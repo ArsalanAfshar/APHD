@@ -97,6 +97,8 @@ CREATE TABLE delivery_requests (
   telegram_update_id INTEGER UNIQUE,
   user_telegram_id INTEGER NOT NULL REFERENCES users(telegram_user_id),
   media_id INTEGER NOT NULL REFERENCES media(id),
+  access_token_id INTEGER NOT NULL REFERENCES access_tokens(id),
+  mtproto_request_message_id INTEGER,
   status TEXT NOT NULL DEFAULT 'pending'
     CHECK (status IN ('pending', 'sending', 'sent', 'failed', 'uncertain', 'denied')),
   telegram_message_id INTEGER,
@@ -171,6 +173,7 @@ CREATE INDEX idx_tokens_expiry ON access_tokens(expires_at);
 CREATE INDEX idx_publications_status ON publications(status, created_at);
 CREATE INDEX idx_delivery_user_time ON delivery_requests(user_telegram_id, requested_at);
 CREATE INDEX idx_delivery_status_lease ON delivery_requests(status, send_lease_until);
+CREATE INDEX idx_delivery_token_user_status ON delivery_requests(access_token_id, user_telegram_id, status);
 CREATE INDEX idx_deletion_due ON deletion_tasks(status, next_attempt_at);
 CREATE INDEX idx_deletion_lease ON deletion_tasks(status, lease_until);
 CREATE INDEX idx_jobs_status_available ON jobs(status, available_at);

@@ -20,7 +20,7 @@
 - مخزن برای **یک منبع: Pornhub** تنظیم شده است. ورودی‌ها URLهای مشخص‌شده در GitHub Variable هستند؛ خزندهٔ عمومیِ جست‌وجوی Pornhub وجود ندارد.
 - فقط URLهایی را ثبت کنید که مجوز مستند بازنشرشان را دارید و سن قانونی/رضایت افراد حاضر در محتوا را تأیید کرده‌اید. این ابزار از کوکی، ورود به Pornhub، دورزدن کنترل دسترسی، DRM یا محافظت محتوا استفاده نمی‌کند. اگر استخراج عمومی با `yt-dlp` کار نکرد، مورد متوقف می‌شود؛ محدودیت را دور نزنید.
 - در حالت پیش‌فرض هر رسانه نیازمند تأیید دستی ادمین است (`/approve ID`). تحویل فایل‌های بالای ۵۰ مگابایت نیز جداگانه غیرفعال است و تا موفقیت POC فعال نمی‌شود.
-- اجرای اولیهٔ Bot API محدود به ۵۰ مگابایت برای آپلود مستقیم است. برای فایل بزرگ‌تر، MTProto لازم است. مسیر **MTProto → کانال خصوصی → `copyMessage` بات** هنوز با حساب واقعی این پروژه آزمایش نشده؛ تا موفقیت POC، ارسال بزرگ‌فایل را تأییدشده تلقی نکنید.
+- مسیر پردازش، فایل را فقط با MTProto حساب شخصیِ دارای مجوز به کانال خصوصی آرشیو آپلود می‌کند؛ انتخاب `auto` یا Bot API در Processor رد می‌شود و Secret توکن ربات اصلاً به workflow پردازش داده نمی‌شود. ارسال خصوصی به کاربر هنوز با Bot API `copyMessage` انجام می‌شود، نه با آپلود مستقیم؛ تحویل >۵۰MB خاموش است تا مسیر واقعی MTProto → کانال خصوصی → `copyMessage` در POC بررسی شود. بنابراین اگر منظورتان «عدم استفاده از Bot API حتی برای کپی تحویل به کاربر» است، آن بخش هنوز پیاده‌سازی نشده است.
 - سقف runner استاندارد فعلاً ۱ GiB و شرط فضای آزاد `3 × اندازه فایل + 3 GiB` است. عدد آزاد واقعی را خود workflow با `df` می‌سنجد.
 - پیام‌های دریافت‌شده حذف می‌شوند، اما هدف ۲۰ ثانیه best-effort است؛ حذف از دستگاه کاربر یا کانال آرشیو را تضمین نمی‌کند.
 - هیچ سرویس پولی را فعال نکنید. اگر Cloudflare/GitHub درخواست ارتقای پولی کرد، متوقف شوید و سهمیه‌ها را بررسی کنید.
@@ -136,7 +136,7 @@ Secret webhook header توسط Worker بررسی می‌شود. توکن را د
 | نام | مقدار |
 |---|---|
 | `PROCESSOR_API_KEY` | همان مقدار Secret سمت Worker |
-| `TELEGRAM_BOT_TOKEN` | توکن BotFather؛ برای فایل‌های کوچک، جدا از نشست MTProto |
+| `TELEGRAM_BOT_TOKEN` | توکن BotFather؛ برای Worker و POC copyMessage، جدا از نشست MTProto؛ به workflow آپلود داده نمی‌شود |
 | `TELEGRAM_API_ID` | API ID عددی MTProto |
 | `TELEGRAM_API_HASH` | API hash MTProto |
 | `TELEGRAM_MT_SESSION` | نشست حساب آپلودکننده |
@@ -224,7 +224,7 @@ npx wrangler dev
 
 | نام | محل | توضیح |
 |---|---|---|
-| `TELEGRAM_BOT_TOKEN` | Worker Secret و GitHub Environment Secret | Bot API؛ هرگز MTProto session نیست |
+| `TELEGRAM_BOT_TOKEN` | Worker Secret؛ فقط برای POC محلی نیز لازم است | فقط Bot API؛ هرگز MTProto session نیست و به workflow آپلود داده نمی‌شود |
 | `TELEGRAM_WEBHOOK_SECRET` | Worker Secret | مقدار `secret_token` برای Webhook |
 | `TELEGRAM_ADMIN_ID` | Worker Secret | شناسهٔ عددی ادمین مجاز |
 | `PROCESSOR_API_KEY` | Worker Secret و GitHub Environment Secret | احراز endpoint داخلی پردازش |

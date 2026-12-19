@@ -212,8 +212,8 @@ async function handleStart(env: Env, update: TgUpdate, message: TgMessage) {
     .bind(record.token_id).run();
   if ((tokenUse.meta.changes ?? 0) !== 1) { await respondTelegram(env, message.chat.id, 'این لینک قبلاً استفاده شده یا دیگر معتبر نیست.'); return; }
   const key = `tg-update:${update.update_id}`;
-  const inserted = await env.DB.prepare(`INSERT OR IGNORE INTO delivery_requests (idempotency_key, telegram_update_id, user_telegram_id, media_id, status)
-    VALUES (?, ?, ?, ?, 'pending')`).bind(key, update.update_id, user.id, record.media_id).run();
+  const inserted = await env.DB.prepare(`INSERT OR IGNORE INTO delivery_requests (idempotency_key, telegram_update_id, user_telegram_id, media_id, access_token_id, status)
+    VALUES (?, ?, ?, ?, ?, 'pending')`).bind(key, update.update_id, user.id, record.media_id, record.token_id).run();
   if ((inserted.meta.changes ?? 0) === 0) return;
   const delivery = await env.DB.prepare('SELECT id FROM delivery_requests WHERE idempotency_key=?').bind(key).first<{ id: number }>();
   if (!delivery) throw new Error('delivery request insert was not readable');
@@ -330,7 +330,7 @@ async function handleIngest(request: Request, env: Env): Promise<Response> {
   if (!input.creator_id || input.creator_id.length > 128 || !input.external_id || input.external_id.length > 200 ||
       !input.title || input.title.length > 500 || !validPornhubUrl(input.canonical_url) || input.canonical_url.length > 2048 ||
       !Number.isSafeInteger(input.byte_size) || input.byte_size <= 0 || !/^[a-f0-9]{64}$/i.test(input.sha256) ||
-      !['bot_api', 'mtproto'].includes(input.storage_transport) || !Number.isSafeInteger(input.telegram_storage_chat_id) ||
+      input.storage_transport !== 'mtproto' || !Number.isSafeInteger(input.telegram_storage_chat_id) ||
       !Number.isSafeInteger(input.telegram_storage_message_id) || input.telegram_storage_message_id <= 0 ||
       (input.score !== undefined && (!Number.isFinite(input.score) || input.score < 0 || input.score > 1)) ||
       JSON.stringify(input.metadata ?? {}).length > 16000 || !validThumbnailUrl(input.thumbnail_url)) return json({ error: 'invalid_metadata' }, 400);

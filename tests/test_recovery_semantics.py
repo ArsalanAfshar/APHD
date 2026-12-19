@@ -14,7 +14,8 @@ def seeded_db() -> sqlite3.Connection:
     db.execute("INSERT INTO users (telegram_user_id) VALUES (123)")
     db.execute("INSERT INTO sources (adapter_key, creator_id, display_name, authorization_basis, redistribution_confirmed) VALUES ('pornhub','c1','c1','authorized redistribution record',1)")
     db.execute("INSERT INTO media (source_id, external_id, canonical_url, title, creator_id, status) VALUES (1,'v1','https://www.pornhub.com/view_video.php?viewkey=v1','t','c1','published')")
-    db.execute("INSERT INTO delivery_requests (idempotency_key,telegram_update_id,user_telegram_id,media_id,status) VALUES ('update:1',1,123,1,'sent')")
+    db.execute("INSERT INTO access_tokens (media_id,token_hash,token_ciphertext) VALUES (1,'hash','cipher')")
+    db.execute("INSERT INTO delivery_requests (idempotency_key,telegram_update_id,user_telegram_id,media_id,access_token_id,status) VALUES ('update:1',1,123,1,1,'sent')")
     db.execute("INSERT INTO deletion_tasks (delivery_request_id,idempotency_key,chat_id,message_id,run_at,next_attempt_at,status) VALUES (1,'delete:1',123,90,datetime('now'),datetime('now'),'scheduled')")
     return db
 
@@ -51,7 +52,7 @@ def test_repeated_delete_after_success_is_noop_and_duplicate_delivery_key_is_rej
     retry_claim = db.execute("UPDATE deletion_tasks SET status='leased' WHERE id=1 AND status='scheduled'").rowcount
     assert retry_claim == 0
     try:
-        db.execute("INSERT INTO delivery_requests (idempotency_key,telegram_update_id,user_telegram_id,media_id) VALUES ('update:1',1,123,1)")
+        db.execute("INSERT INTO delivery_requests (idempotency_key,telegram_update_id,user_telegram_id,media_id,access_token_id) VALUES ('update:1',1,123,1,1)")
     except sqlite3.IntegrityError:
         pass
     else:

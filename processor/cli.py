@@ -11,7 +11,6 @@ from processor.downloader import download_media
 from processor.ranking import rank_media
 from processor.source.pornhub import PornhubAdapter, SourceRejected
 from processor.transports.base import StoredMessage
-from processor.transports.bot_api import BOT_API_UPLOAD_LIMIT, BotApiTransport
 from processor.transports.mtproto import MtprotoTransport
 from processor.verification import verify_file
 from processor.worker_client import WorkerClient
@@ -27,15 +26,10 @@ def _urls() -> list[str]:
     return [line.strip() for line in os.environ.get("PORN_URLS", "").splitlines() if line.strip()]
 
 
-def _transport(size: int):
-    choice = os.environ.get("UPLOAD_TRANSPORT", "auto").lower()
-    if choice not in {"auto", "bot_api", "mtproto"}:
-        raise ValueError("UPLOAD_TRANSPORT must be auto, bot_api, or mtproto")
-    if choice == "bot_api" or (choice == "auto" and size <= BOT_API_UPLOAD_LIMIT):
-        if size <= BOT_API_UPLOAD_LIMIT and os.environ.get("TELEGRAM_BOT_TOKEN"):
-            return BotApiTransport()
-        if choice == "bot_api":
-            raise ValueError("Bot API transport requires TELEGRAM_BOT_TOKEN and files no larger than 50 MB")
+def _transport():
+    choice = os.environ.get("UPLOAD_TRANSPORT", "mtproto").lower()
+    if choice != "mtproto":
+        raise ValueError("UPLOAD_TRANSPORT must be mtproto; Bot API uploads are disabled")
     return MtprotoTransport()
 
 
@@ -79,7 +73,7 @@ def process_one(url: str, *, adapter: PornhubAdapter, max_bytes: int, allowlist:
                 client.complete_job(job_id)
                 print(json.dumps({"ok": True, "duplicate": True, "media_id": digest_check.get("media_id"), "status": digest_check.get("status"), "sha256": digest}))
                 return digest_check
-            uploader = _transport(actual_size)
+            uploader = _transport()
             stored = uploader.upload(file_path, chat_id=storage_channel, caption=metadata.title)
             if stored.chat_id != storage_channel or stored.reported_size not in (None, actual_size):
                 raise RuntimeError("Uploaded Telegram message does not match requested storage channel/size")
