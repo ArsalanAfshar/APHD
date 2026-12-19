@@ -1,0 +1,54 @@
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+import yt_dlp
+
+from processor.source.pornhub import MediaMetadata
+
+GIB = 1024**3
+
+
+def require_disk_space(work_dir: Path, input_bytes: int) -> int:
+    """Budget three media-sized copies plus a 3 GiB free-space reserve."""
+    free = shutil.disk_usage(work_dir).free
+    required = 3 * input_bytes + 3 * GIB
+    if free < required:
+        raise OSError(f"Insufficient runner disk: need {required} free bytes, have {free}")
+    return free
+
+
+def download_media(metadata: MediaMetadata, output_dir: Path, *, max_bytes: int, quality_format: str) -> Path:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    estimated = metadata.estimated_size or max_bytes
+    if estimated > max_bytes:
+        raise ValueError(f"Estimated media size {estimated} exceeds cap {max_bytes}")
+    require_disk_space(output_dir, min(estimated, max_bytes))
+    output = str(output_dir / "%(id)s.%(ext)s")
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "outtmpl": output,
+        "format": quality_format,
+        "max_filesize": max_bytes,
+        "retries": 3,
+        "fragment_retries": 3,
+        "continuedl": True,
+        "overwrites": False,
+        "ignoreerrors": False,
+        # No cookies, auth, proxy, certificate bypass, or DRM-related options are enabled.
+    }
+    with yt_dlp.YoutubeDL(options) as ydl:
+        result = ydl.extract_info(metadata.canonical_url, download=True)
+        if not isinstance(result, dict):
+            raise RuntimeError("yt-dlp did not return a completed media record")
+        prepared = Path(ydl.prepare_filename(result))
+        if prepared.exists():
+            return prepared
+        # A postprocessor may change the extension. Select exactly one resulting media file.
+        candidates = [p for p in output_dir.iterdir() if p.is_file() and p.stat().st_size > 0]
+        if len(candidates) != 1:
+            raise RuntimeError(f"Expected exactly one downloaded media file, found {len(candidates)}")
+        return candidates[0]

@@ -1,0 +1,43 @@
+name = "aphd-telegram-worker"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+[observability]
+enabled = true
+
+[vars]
+TELEGRAM_BOT_USERNAME = "CHANGE_ME_bot"
+PUBLIC_CHANNEL_ID = "CHANGE_ME_PUBLIC_CHANNEL_ID"
+STORAGE_CHANNEL_ID = "CHANGE_ME_PRIVATE_STORAGE_CHANNEL_ID"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "aphd-media"
+database_id = "REPLACE_WITH_CLOUDFLARE_D1_DATABASE_ID"
+migrations_dir = "../../database/migrations"
+
+[[queues.producers]]
+binding = "DELIVERY_QUEUE"
+queue = "aphd-delivery"
+
+[[queues.producers]]
+binding = "DELETE_QUEUE"
+queue = "aphd-delete"
+
+[[queues.consumers]]
+queue = "aphd-delivery"
+max_batch_size = 5
+max_batch_timeout = 2
+max_retries = 5
+dead_letter_queue = "aphd-delivery-dlq"
+
+[[queues.consumers]]
+queue = "aphd-delete"
+max_batch_size = 10
+max_batch_timeout = 2
+max_retries = 10
+dead_letter_queue = "aphd-delete-dlq"
+
+[triggers]
+crons = ["* * * * *"]
