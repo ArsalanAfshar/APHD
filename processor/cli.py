@@ -7,6 +7,10 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 from processor.downloader import download_media
 from processor.ranking import rank_media
 from processor.source.pornhub import PornhubAdapter, SourceRejected
@@ -138,89 +142,141 @@ def process_one(url: str, *, adapter: PornhubAdapter, max_bytes: int, allowlist:
         raise
 
 
-def main() -> int:
-    if len(sys.argv) < 2 or sys.argv[1] not in {"run", "discover"}:
-        print("usage: python -m processor.cli {discover|run}", file=sys.stderr)
-        return 2
-    mode = sys.argv[1]
-    max_bytes = int(os.environ.get("MAX_MEDIA_BYTES", str(GIB)))
-    if max_bytes <= 0 or max_bytes > GIB:
-        print("MAX_MEDIA_BYTES must be from 1 byte through 1 GiB on standard GitHub runners", file=sys.stderr)
-        return 2
-    allowlist = _creator_allowlist()
-    if mode == "run" and not allowlist:
-        print("PH_AUTHORIZED_CREATOR_IDS must be '*' for a declared blanket scope or list authorized Creator IDs", file=sys.stderr)
-        return 2
-    max_items = int(os.environ.get("MAX_ITEMS_PER_RUN", "15"))
-    max_scan = int(os.environ.get("MAX_DISCOVERY_SCAN", "100"))
-    if not 1 <= max_items <= 15 or not max_items <= max_scan <= 250:
-        print("MAX_ITEMS_PER_RUN must be 1..15 and MAX_DISCOVERY_SCAN must be between it and 250", file=sys.stderr)
-        return 2
-    configured_age = int(os.environ.get("MAX_VIDEO_AGE_DAYS", "30"))
-    configured_views = int(os.environ.get("MIN_VIEWS", "50000"))
-    config = DiscoveryConfig(
-        min_views=configured_views,
-        max_age_days=configured_age,
-        max_results=max_items,
+def _discovery_config(*, batch_size: int, max_scan: int) -> DiscoveryConfig:
+    return DiscoveryConfig(
+        min_views=int(os.environ.get("MIN_VIEWS", "50000")),
+        max_age_days=int(os.environ.get("MAX_VIDEO_AGE_DAYS", "30")),
+        max_results=batch_size,
         max_scan=max_scan,
         discovery_urls=_discovery_urls(),
     )
-    adapter = PornhubAdapter()
+
+
+def _metadata_payload(metadata) -> dict:
+    return {
+        "creator_id": metadata.creator_id,
+        "external_id": metadata.external_id,
+        "canonical_url": metadata.canonical_url,
+        "view_count": metadata.raw.get("view_count"),
+        "published_at": metadata.published_at,
+        "estimated_size": metadata.estimated_size,
+    }
+
+
+def _format_selector() -> str:
+    return "bestvideo[height<=720][height>=360]+bestaudio/best[height<=720][height>=360]"
+
+
+def _valid_limits() -> tuple[int, int]:
+    max_items = int(os.environ.get("MAX_ITEMS_PER_RUN", "10"))
+    max_scan = int(os.environ.get("MAX_DISCOVERY_SCAN", "250"))
+    if not 1 <= max_items <= 50:
+        raise ValueError("MAX_ITEMS_PER_RUN must be between 1 and 50")
+    if not max_items <= max_scan <= 250:
+        raise ValueError("MAX_DISCOVERY_SCAN must be between MAX_ITEMS_PER_RUN and 250")
+    return max_items, max_scan
+
+
+def _run_local_discovery(*, submit: bool) -> int:
+    allowlist = _creator_allowlist()
+    if not allowlist:
+        print("PH_AUTHORIZED_CREATOR_IDS must contain authorized Creator IDs", file=sys.stderr)
+        return 2
+    batch_size = int(os.environ.get("DISCOVERY_BATCH_SIZE", "50"))
+    _, max_scan = _valid_limits()
+    if not 1 <= batch_size <= 50 or batch_size > max_scan:
+        print("DISCOVERY_BATCH_SIZE must be between 1 and min(50, MAX_DISCOVERY_SCAN)", file=sys.stderr)
+        return 2
+    config = _discovery_config(batch_size=batch_size, max_scan=max_scan)
     try:
-        candidates = find_popular_recent(adapter, config)
+        candidates = find_popular_recent(PornhubAdapter(), config)
     except Exception as error:
         print(f"discovery_failed={type(error).__name__}: {error}", file=sys.stderr)
         return 1
-    if mode == "discover":
-        for metadata in candidates:
+    authorized = [item for item in candidates if _creator_allowed(item.creator_id, allowlist)]
+    skipped = len(candidates) - len(authorized)
+    if not submit:
+        for metadata in authorized:
             print(json.dumps({
                 "id": metadata.external_id, "creator_id": metadata.creator_id,
                 "title": metadata.title, "url": metadata.canonical_url,
                 "views": metadata.raw.get("view_count"), "published_at": metadata.published_at,
                 "quality": metadata.quality,
             }, ensure_ascii=False))
-        if not candidates:
-            print(json.dumps({"ok": True, "selected": 0, "reason": "no_candidates_met_filters"}))
+        print(json.dumps({"ok": True, "discovered": len(candidates), "authorized": len(authorized), "skipped_not_allowlisted": skipped}))
         return 0
+    if not authorized:
+        print(json.dumps({"ok": True, "discovered": len(candidates), "submitted": 0, "skipped_not_allowlisted": skipped}))
+        return 0
+    try:
+        result = WorkerClient().submit_discovery([_metadata_payload(item) for item in authorized])
+    except Exception as error:
+        print(f"discovery_submit_failed={type(error).__name__}: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps({"ok": True, "discovered": len(candidates), "skipped_not_allowlisted": skipped, **result}))
+    return 0
+
+
+def _run_queued_processing() -> int:
+    allowlist = _creator_allowlist()
+    if not allowlist:
+        print("PH_AUTHORIZED_CREATOR_IDS must contain authorized Creator IDs", file=sys.stderr)
+        return 2
+    max_items, _ = _valid_limits()
+    max_bytes = int(os.environ.get("MAX_MEDIA_BYTES", str(GIB)))
+    if max_bytes <= 0 or max_bytes > GIB:
+        print("MAX_MEDIA_BYTES must be from 1 byte through 1 GiB on standard GitHub runners", file=sys.stderr)
+        return 2
     client = WorkerClient()
-    selected = []
-    for metadata in candidates:
-        if not _creator_allowed(metadata.creator_id, allowlist):
-            print(f"candidate_skipped={metadata.external_id}:creator_not_allowlisted", file=sys.stderr)
-            continue
+    adapter = PornhubAdapter()
+    attempted = failures = skipped = 0
+    for _ in range(max_items):
         try:
-            check = client.check(
-                creator_id=metadata.creator_id, external_id=metadata.external_id,
-                canonical_url=metadata.canonical_url, estimated_size=metadata.estimated_size,
-                view_count=metadata.raw.get("view_count"), published_at=metadata.published_at,
-            )
+            candidate = client.claim_candidate()
         except Exception as error:
-            print(f"candidate_check_failed={metadata.external_id}:{type(error).__name__}", file=sys.stderr)
-            continue
-        if check.get("blocked"):
-            print(f"candidate_skipped={metadata.external_id}:{check.get('error', 'blocked')}", file=sys.stderr)
-            continue
-        if check.get("duplicate"):
-            continue
-        selected.append(metadata)
-        if len(selected) >= max_items:
+            print(f"candidate_claim_failed={type(error).__name__}: {error}", file=sys.stderr)
+            return 1
+        if candidate is None:
             break
-    if not selected:
-        print(json.dumps({"ok": True, "selected": 0, "reason": "no_new_candidates_meeting_filters_and_authorization"}))
-        return 0
-    format_selector = "bestvideo[height<=720][height>=360]+bestaudio/best[height<=720][height>=360]"
-    failures = 0
-    for metadata in selected:
+        candidate_id = int(candidate["id"])
+        attempted += 1
         try:
-            process_one(
+            creator_id = str(candidate["creator_id"])
+            if not _creator_allowed(creator_id, allowlist):
+                client.complete_candidate(candidate_id)
+                skipped += 1
+                print(f"candidate_skipped={candidate_id}:creator_not_allowlisted", file=sys.stderr)
+                continue
+            metadata = adapter.inspect(str(candidate["canonical_url"]))
+            if metadata.creator_id != creator_id or metadata.external_id != str(candidate["external_id"]):
+                raise SourceRejected("Candidate URL resolved to a different creator or media id")
+            result = process_one(
                 metadata.canonical_url, adapter=adapter, max_bytes=max_bytes,
-                allowlist=allowlist, format_selector=format_selector, metadata=metadata,
+                allowlist=allowlist, format_selector=_format_selector(), metadata=metadata,
             )
+            if result.get("skipped") or result.get("duplicate"):
+                skipped += 1
+            client.complete_candidate(candidate_id)
         except Exception as error:
             failures += 1
-            print(f"item_failed={metadata.external_id}:{type(error).__name__}: {error}", file=sys.stderr)
-    print(json.dumps({"ok": failures == 0, "selected": len(selected), "failed": failures}))
+            print(f"candidate_failed={candidate_id}:{type(error).__name__}: {error}", file=sys.stderr)
+            try:
+                client.fail_candidate(candidate_id, f"{type(error).__name__}: {error}")
+            except Exception as state_error:
+                print(f"candidate_state_update_warning={type(state_error).__name__}", file=sys.stderr)
+    print(json.dumps({"ok": failures == 0, "attempted": attempted, "skipped": skipped, "failed": failures}))
     return 1 if failures else 0
+
+
+def main() -> int:
+    commands = {"discover", "submit-discovery", "run"}
+    if len(sys.argv) < 2 or sys.argv[1] not in commands:
+        print("usage: python -m processor.cli {discover|submit-discovery|run}", file=sys.stderr)
+        return 2
+    mode = sys.argv[1]
+    if mode == "run":
+        return _run_queued_processing()
+    return _run_local_discovery(submit=mode == "submit-discovery")
 
 
 if __name__ == "__main__":

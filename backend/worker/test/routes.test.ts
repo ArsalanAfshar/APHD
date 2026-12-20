@@ -24,6 +24,22 @@ describe('HTTP security boundaries', () => {
     }), env);
     expect(response.status).toBe(401);
   });
+  it('protects discovery submission and claim endpoints with the processor secret', async () => {
+    for (const path of ['/internal/discovery/submit', '/internal/discovery/claim', '/internal/discovery/complete', '/internal/discovery/fail']) {
+      const response = await worker.fetch(new Request(`https://worker.test${path}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+      }), env);
+      expect(response.status).toBe(401);
+    }
+  });
+  it('rejects discovery batches over the hard 50-candidate limit before database access', async () => {
+    const response = await worker.fetch(new Request('https://worker.test/internal/discovery/submit', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'X-Processor-Key': 'processor-secret' },
+      body: JSON.stringify({ items: Array.from({ length: 51 }, () => ({})) }),
+    }), env);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: 'invalid_batch_size', max_items: 50 });
+  });
   it('rejects processor metadata outside the recent/popular discovery policy before database access', async () => {
     const response = await worker.fetch(new Request('https://worker.test/internal/media/check', {
       method: 'POST', headers: { 'content-type': 'application/json', 'X-Processor-Key': 'processor-secret' },

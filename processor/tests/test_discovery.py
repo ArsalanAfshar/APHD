@@ -80,6 +80,12 @@ def test_popular_recent_filters_then_ranks_candidates():
     assert [item.external_id for item in result] == ["high", "low"]
 
 
+def test_discovery_batch_allows_50_and_rejects_more():
+    DiscoveryConfig(max_results=50, max_scan=50).validate()
+    with pytest.raises(ValueError):
+        DiscoveryConfig(max_results=51, max_scan=100).validate()
+
+
 def test_minimum_views_and_recency_bounds_cannot_be_weakened():
     with pytest.raises(ValueError):
         DiscoveryConfig(min_views=1).validate()

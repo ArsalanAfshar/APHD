@@ -265,6 +265,96 @@ function validThumbnailUrl(raw: string | undefined): boolean {
       (host === 'pornhub.com' || host.endsWith('.pornhub.com') || host === 'phncdn.com' || host.endsWith('.phncdn.com'));
   } catch { return false; }
 }
+interface DiscoveryCandidateInput {
+  creator_id?: string; external_id?: string; canonical_url?: string;
+  view_count?: number; published_at?: string; estimated_size?: number;
+}
+const MAX_DISCOVERY_BATCH = 50;
+const MAX_DISCOVERY_ATTEMPTS = 5;
+function processorAuthorized(request: Request, env: Env): boolean {
+  const key = request.headers.get('X-Processor-Key') ?? '';
+  return Boolean(env.PROCESSOR_API_KEY && constantTimeEqual(key, env.PROCESSOR_API_KEY));
+}
+function authorizedSourceQuery(env: Env, creatorId: string) {
+  return env.DB.prepare("SELECT id FROM sources WHERE adapter_key='pornhub' AND creator_id IN (?, '*') AND enabled=1 AND redistribution_confirmed=1 ORDER BY CASE WHEN creator_id=? THEN 0 ELSE 1 END LIMIT 1")
+    .bind(creatorId, creatorId);
+}
+async function handleDiscoverySubmit(request: Request, env: Env): Promise<Response> {
+  if (!processorAuthorized(request, env)) return json({ error: 'unauthorized' }, 401);
+  let input: { items?: unknown[] };
+  try { input = await request.json() as typeof input; } catch { return json({ error: 'invalid_json' }, 400); }
+  if (!Array.isArray(input.items) || input.items.length < 1 || input.items.length > MAX_DISCOVERY_BATCH) {
+    return json({ error: 'invalid_batch_size', max_items: MAX_DISCOVERY_BATCH }, 400);
+  }
+  const items = input.items as DiscoveryCandidateInput[];
+  for (const item of items) {
+    if (!item || typeof item !== 'object' || !item.creator_id || item.creator_id.length > 128 ||
+        !item.external_id || item.external_id.length > 200 || !item.canonical_url || item.canonical_url.length > 2048 ||
+        !validPornhubUrl(item.canonical_url) || !validPopularity(item.view_count, item.published_at) ||
+        (item.estimated_size !== undefined && (!Number.isSafeInteger(item.estimated_size) || item.estimated_size <= 0))) {
+      return json({ error: 'invalid_candidate' }, 400);
+    }
+  }
+  const cap = await setting(env, 'max_media_bytes', 1073741824);
+  let accepted = 0;
+  let duplicates = 0;
+  let denied = 0;
+  let tooLarge = 0;
+  for (const item of items) {
+    if (item.estimated_size && item.estimated_size > cap) { tooLarge += 1; continue; }
+    const source = await authorizedSourceQuery(env, item.creator_id!).first<{ id: number }>();
+    if (!source) { denied += 1; continue; }
+    const result = await env.DB.prepare(`INSERT OR IGNORE INTO discovery_candidates
+      (creator_id, external_id, canonical_url, view_count, published_at, estimated_size)
+      VALUES (?, ?, ?, ?, ?, ?)`)
+      .bind(item.creator_id!, item.external_id!, item.canonical_url!, item.view_count!, item.published_at!, item.estimated_size ?? null).run();
+    if ((result.meta.changes ?? 0) === 1) accepted += 1;
+    else duplicates += 1;
+  }
+  return json({ ok: true, received: items.length, accepted, duplicates, denied, too_large: tooLarge });
+}
+async function handleDiscoveryClaim(request: Request, env: Env): Promise<Response> {
+  if (!processorAuthorized(request, env)) return json({ error: 'unauthorized' }, 401);
+  await env.DB.prepare(`UPDATE discovery_candidates SET status='dead', lease_until=NULL,
+      last_error=COALESCE(last_error, 'candidate lease expired after max attempts'), updated_at=CURRENT_TIMESTAMP
+    WHERE status='leased' AND lease_until < CURRENT_TIMESTAMP AND attempts >= ?`).bind(MAX_DISCOVERY_ATTEMPTS).run();
+  const candidate = await env.DB.prepare(`SELECT c.id, c.creator_id, c.external_id, c.canonical_url,
+      c.view_count, c.published_at, c.estimated_size
+    FROM discovery_candidates c
+    WHERE c.attempts < ? AND ((c.status='queued' AND c.available_at<=CURRENT_TIMESTAMP)
+      OR (c.status='leased' AND c.lease_until<CURRENT_TIMESTAMP))
+      AND EXISTS (SELECT 1 FROM sources s WHERE s.adapter_key='pornhub'
+        AND s.creator_id IN (c.creator_id, '*') AND s.enabled=1 AND s.redistribution_confirmed=1)
+    ORDER BY c.created_at, c.id LIMIT 1`).bind(MAX_DISCOVERY_ATTEMPTS).first<{
+      id: number; creator_id: string; external_id: string; canonical_url: string;
+      view_count: number; published_at: string; estimated_size: number | null;
+    }>();
+  if (!candidate) return json({ ok: true, candidate: null });
+  const claimed = await env.DB.prepare(`UPDATE discovery_candidates SET status='leased', attempts=attempts+1,
+      lease_until=datetime('now', '+6 hours'), updated_at=CURRENT_TIMESTAMP WHERE id=? AND
+      ((status='queued' AND available_at<=CURRENT_TIMESTAMP) OR (status='leased' AND lease_until<CURRENT_TIMESTAMP))`)
+    .bind(candidate.id).run();
+  if ((claimed.meta.changes ?? 0) !== 1) return json({ ok: true, candidate: null, busy: true });
+  return json({ ok: true, candidate });
+}
+async function handleDiscoveryResult(request: Request, env: Env, outcome: 'complete' | 'fail'): Promise<Response> {
+  if (!processorAuthorized(request, env)) return json({ error: 'unauthorized' }, 401);
+  let input: { candidate_id?: number; error?: string };
+  try { input = await request.json() as typeof input; } catch { return json({ error: 'invalid_json' }, 400); }
+  if (!Number.isSafeInteger(input.candidate_id) || (input.candidate_id ?? 0) <= 0) return json({ error: 'invalid_candidate_id' }, 400);
+  if (outcome === 'complete') {
+    const result = await env.DB.prepare("UPDATE discovery_candidates SET status='done', lease_until=NULL, last_error=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='leased'")
+      .bind(input.candidate_id).run();
+    return json({ ok: true, completed: (result.meta.changes ?? 0) === 1 });
+  }
+  const error = String(input.error ?? 'processing failed').slice(0, 300);
+  const result = await env.DB.prepare(`UPDATE discovery_candidates SET
+      status=CASE WHEN attempts >= ? THEN 'dead' ELSE 'queued' END,
+      available_at=datetime('now', '+300 seconds'), lease_until=NULL, last_error=?, updated_at=CURRENT_TIMESTAMP
+    WHERE id=? AND status='leased'`).bind(MAX_DISCOVERY_ATTEMPTS, error, input.candidate_id).run();
+  return json({ ok: true, updated: (result.meta.changes ?? 0) === 1 });
+}
+
 async function handleSourceCheck(request: Request, env: Env): Promise<Response> {
   const key = request.headers.get('X-Processor-Key') ?? '';
   if (!env.PROCESSOR_API_KEY || !constantTimeEqual(key, env.PROCESSOR_API_KEY)) return json({ error: 'unauthorized' }, 401);
@@ -588,6 +678,10 @@ export default {
     }
     if (request.method === 'POST' && url.pathname === '/telegram/webhook') return handleTelegramWebhook(request, env);
     if (request.method === 'POST' && url.pathname === '/internal/media/check') return handleSourceCheck(request, env);
+    if (request.method === 'POST' && url.pathname === '/internal/discovery/submit') return handleDiscoverySubmit(request, env);
+    if (request.method === 'POST' && url.pathname === '/internal/discovery/claim') return handleDiscoveryClaim(request, env);
+    if (request.method === 'POST' && url.pathname === '/internal/discovery/complete') return handleDiscoveryResult(request, env, 'complete');
+    if (request.method === 'POST' && url.pathname === '/internal/discovery/fail') return handleDiscoveryResult(request, env, 'fail');
     if (request.method === 'POST' && url.pathname === '/internal/jobs/claim') return handleProcessorJob(request, env, 'claim');
     if (request.method === 'POST' && url.pathname === '/internal/jobs/complete') return handleProcessorJob(request, env, 'complete');
     if (request.method === 'POST' && url.pathname === '/internal/jobs/fail') return handleProcessorJob(request, env, 'fail');

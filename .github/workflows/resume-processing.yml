@@ -1,8 +1,8 @@
 name: Resume pending media jobs
 
 # GitHub Actions does not keep a worker alive. This scheduled runner re-reads D1-backed jobs
-# and safely skips finished/busy items. The workflow shares a concurrency group with the
-# weekly processor, so it cannot process the same source list at the same time.
+# and claims discovery candidates submitted by the local discovery agent. The shared
+# concurrency group prevents overlapping processing runs.
 on:
   workflow_dispatch:
   schedule:
@@ -24,10 +24,6 @@ jobs:
       WORKER_BASE_URL: ${{ vars.WORKER_BASE_URL }}
       PROCESSOR_API_KEY: ${{ secrets.PROCESSOR_API_KEY }}
       STORAGE_CHANNEL_ID: ${{ vars.STORAGE_CHANNEL_ID }}
-      PORN_DISCOVERY_URLS: ${{ vars.PORN_DISCOVERY_URLS }}
-      MIN_VIEWS: ${{ vars.MIN_VIEWS || '50000' }}
-      MAX_VIDEO_AGE_DAYS: ${{ vars.MAX_VIDEO_AGE_DAYS || '30' }}
-      MAX_DISCOVERY_SCAN: ${{ vars.MAX_DISCOVERY_SCAN || '100' }}
       PH_AUTHORIZED_CREATOR_IDS: ${{ vars.PH_AUTHORIZED_CREATOR_IDS }}
       MAX_MEDIA_BYTES: ${{ vars.MAX_MEDIA_BYTES || '1073741824' }}
       MAX_ITEMS_PER_RUN: ${{ vars.MAX_ITEMS_PER_RUN || '10' }}
@@ -55,7 +51,7 @@ jobs:
           PY
       - name: Install processor
         run: python -m pip install --disable-pip-version-check -r processor/requirements.txt
-      - name: Resume unfinished work from D1 state
+      - name: Process queued candidates from D1 state
         run: |
           set -euo pipefail
           for attempt in 1 2 3; do

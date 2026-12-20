@@ -27,6 +27,51 @@ class WorkerClient:
             raise RuntimeError(f"Worker source check rejected ({response.status_code}): {response.text[:300]}")
         return response.json()
 
+    def submit_discovery(self, items: list[dict]) -> dict:
+        if not items or len(items) > 50:
+            raise ValueError("Discovery submissions must contain 1 to 50 candidates")
+        response = requests.post(
+            f"{self.base_url}/internal/discovery/submit",
+            json={"items": items},
+            headers={"X-Processor-Key": self.api_key},
+            timeout=30,
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Worker discovery submission rejected ({response.status_code}): {response.text[:300]}")
+        return response.json()
+
+    def claim_candidate(self) -> dict | None:
+        response = requests.post(
+            f"{self.base_url}/internal/discovery/claim",
+            json={},
+            headers={"X-Processor-Key": self.api_key},
+            timeout=20,
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Worker discovery claim rejected ({response.status_code}): {response.text[:300]}")
+        result = response.json()
+        return result.get("candidate")
+
+    def complete_candidate(self, candidate_id: int) -> None:
+        response = requests.post(
+            f"{self.base_url}/internal/discovery/complete",
+            json={"candidate_id": candidate_id},
+            headers={"X-Processor-Key": self.api_key},
+            timeout=20,
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Worker candidate completion rejected ({response.status_code})")
+
+    def fail_candidate(self, candidate_id: int, error: str) -> None:
+        response = requests.post(
+            f"{self.base_url}/internal/discovery/fail",
+            json={"candidate_id": candidate_id, "error": error[:300]},
+            headers={"X-Processor-Key": self.api_key},
+            timeout=20,
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Worker candidate failure update rejected ({response.status_code})")
+
     def claim_job(self, *, creator_id: str, external_id: str, canonical_url: str) -> dict:
         response = requests.post(
             f"{self.base_url}/internal/jobs/claim",
