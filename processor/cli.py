@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 from processor.downloader import download_media
 from processor.ranking import rank_media
 from processor.source.pornhub import PornhubAdapter, SourceRejected
+from processor.source.discovery import DEFAULT_DISCOVERY_URLS, DiscoveryConfig, find_popular_recent
 from processor.transports.base import StoredMessage
 from processor.transports.mtproto import MtprotoTransport
 from processor.verification import verify_file
@@ -22,8 +23,15 @@ def _creator_allowlist() -> set[str]:
     return {x.strip() for x in os.environ.get("PH_AUTHORIZED_CREATOR_IDS", "").split(",") if x.strip()}
 
 
-def _urls() -> list[str]:
-    return [line.strip() for line in os.environ.get("PORN_URLS", "").splitlines() if line.strip()]
+def _creator_allowed(creator_id: str, allowlist: set[str]) -> bool:
+    return "*" in allowlist or creator_id in allowlist
+
+
+def _discovery_urls() -> tuple[str, ...]:
+    raw = os.environ.get("PORN_DISCOVERY_URLS", "")
+    if not raw.strip():
+        return DEFAULT_DISCOVERY_URLS
+    return tuple(item.strip() for line in raw.splitlines() for item in line.split(",") if item.strip())
 
 
 def _transport():
@@ -35,10 +43,11 @@ def _transport():
 
 def process_one(url: str, *, adapter: PornhubAdapter, max_bytes: int, allowlist: set[str], format_selector: str, metadata=None) -> dict:
     metadata = metadata or adapter.inspect(url)
-    if metadata.creator_id not in allowlist:
+    if not _creator_allowed(metadata.creator_id, allowlist):
         raise SourceRejected(f"Creator {metadata.creator_id!r} is not in PH_AUTHORIZED_CREATOR_IDS")
     client = WorkerClient()
-    check = client.check(creator_id=metadata.creator_id, external_id=metadata.external_id, canonical_url=metadata.canonical_url, estimated_size=metadata.estimated_size)
+    check = client.check(creator_id=metadata.creator_id, external_id=metadata.external_id, canonical_url=metadata.canonical_url, estimated_size=metadata.estimated_size,
+                         view_count=metadata.raw.get("view_count"), published_at=metadata.published_at)
     if check.get("blocked"):
         print(json.dumps({"ok": True, "skipped": True, "reason": check.get("error")}))
         return check
@@ -64,7 +73,8 @@ def process_one(url: str, *, adapter: PornhubAdapter, max_bytes: int, allowlist:
             file_path = download_media(metadata, directory, max_bytes=max_bytes, quality_format=format_selector)
             actual_size, digest = verify_file(file_path, max_bytes=max_bytes, expected_bytes=metadata.estimated_size)
             digest_check = client.check(creator_id=metadata.creator_id, external_id=metadata.external_id,
-                                        canonical_url=metadata.canonical_url, sha256=digest, estimated_size=actual_size)
+                                        canonical_url=metadata.canonical_url, sha256=digest, estimated_size=actual_size,
+                                        view_count=metadata.raw.get("view_count"), published_at=metadata.published_at)
             if digest_check.get("blocked"):
                 client.complete_job(job_id)
                 print(json.dumps({"ok": True, "skipped": True, "reason": digest_check.get("error"), "sha256": digest}))
@@ -89,6 +99,7 @@ def process_one(url: str, *, adapter: PornhubAdapter, max_bytes: int, allowlist:
                 "thumbnail_url": metadata.raw.get("thumbnail"),
                 "mime_type": metadata.mime_type,
                 "byte_size": actual_size,
+                "view_count": int(metadata.raw.get("view_count") or 0),
                 "sha256": digest,
                 "score": rank_media(metadata.raw),
                 "storage_transport": stored.transport,
@@ -97,6 +108,8 @@ def process_one(url: str, *, adapter: PornhubAdapter, max_bytes: int, allowlist:
                 "category": os.environ.get("MEDIA_CATEGORY", "general"),
                 "metadata": {
                     "view_count": metadata.raw.get("view_count"),
+                    "categories": metadata.raw.get("categories") or [],
+                    "tags": metadata.raw.get("tags") or [],
                     "extractor": metadata.raw.get("extractor_key"),
                     "source_host": urlparse(metadata.canonical_url).hostname,
                 },
@@ -129,40 +142,84 @@ def main() -> int:
     if len(sys.argv) < 2 or sys.argv[1] not in {"run", "discover"}:
         print("usage: python -m processor.cli {discover|run}", file=sys.stderr)
         return 2
-    max_bytes = int(os.environ.get("MAX_MEDIA_BYTES", str(1024**3)))
+    mode = sys.argv[1]
+    max_bytes = int(os.environ.get("MAX_MEDIA_BYTES", str(GIB)))
     if max_bytes <= 0 or max_bytes > GIB:
         print("MAX_MEDIA_BYTES must be from 1 byte through 1 GiB on standard GitHub runners", file=sys.stderr)
         return 2
     allowlist = _creator_allowlist()
-    if not allowlist:
-        print("PH_AUTHORIZED_CREATOR_IDS is empty; refusing to discover or download content", file=sys.stderr)
+    if mode == "run" and not allowlist:
+        print("PH_AUTHORIZED_CREATOR_IDS must be '*' for a declared blanket scope or list authorized Creator IDs", file=sys.stderr)
         return 2
-    urls = _urls()
-    max_items = int(os.environ.get("MAX_ITEMS_PER_RUN", "10"))
-    if max_items < 1 or max_items > 100:
-        print("MAX_ITEMS_PER_RUN must be between 1 and 100", file=sys.stderr)
+    max_items = int(os.environ.get("MAX_ITEMS_PER_RUN", "15"))
+    max_scan = int(os.environ.get("MAX_DISCOVERY_SCAN", "100"))
+    if not 1 <= max_items <= 15 or not max_items <= max_scan <= 250:
+        print("MAX_ITEMS_PER_RUN must be 1..15 and MAX_DISCOVERY_SCAN must be between it and 250", file=sys.stderr)
         return 2
-    if len(urls) > max_items:
-        print(f"PORN_URLS contains {len(urls)} items; configured per-run maximum is {max_items}", file=sys.stderr)
-        return 2
-    if not urls:
-        print("PORN_URLS is empty; provide explicit authorized Pornhub URLs", file=sys.stderr)
-        return 2
+    configured_age = int(os.environ.get("MAX_VIDEO_AGE_DAYS", "30"))
+    configured_views = int(os.environ.get("MIN_VIEWS", "50000"))
+    config = DiscoveryConfig(
+        min_views=configured_views,
+        max_age_days=configured_age,
+        max_results=max_items,
+        max_scan=max_scan,
+        discovery_urls=_discovery_urls(),
+    )
     adapter = PornhubAdapter()
-    failures = 0
-    for url in urls:
+    try:
+        candidates = find_popular_recent(adapter, config)
+    except Exception as error:
+        print(f"discovery_failed={type(error).__name__}: {error}", file=sys.stderr)
+        return 1
+    if mode == "discover":
+        for metadata in candidates:
+            print(json.dumps({
+                "id": metadata.external_id, "creator_id": metadata.creator_id,
+                "title": metadata.title, "url": metadata.canonical_url,
+                "views": metadata.raw.get("view_count"), "published_at": metadata.published_at,
+                "quality": metadata.quality,
+            }, ensure_ascii=False))
+        if not candidates:
+            print(json.dumps({"ok": True, "selected": 0, "reason": "no_candidates_met_filters"}))
+        return 0
+    client = WorkerClient()
+    selected = []
+    for metadata in candidates:
+        if not _creator_allowed(metadata.creator_id, allowlist):
+            print(f"candidate_skipped={metadata.external_id}:creator_not_allowlisted", file=sys.stderr)
+            continue
         try:
-            metadata = adapter.inspect(url)
-            if metadata.creator_id not in allowlist:
-                raise SourceRejected(f"creator {metadata.creator_id!r} is not allowlisted")
-            if sys.argv[1] == "discover":
-                print(json.dumps({"id": metadata.external_id, "creator_id": metadata.creator_id, "title": metadata.title, "url": metadata.canonical_url, "estimated_size": metadata.estimated_size}))
-            else:
-                process_one(url, adapter=adapter, max_bytes=max_bytes, allowlist=allowlist,
-                            format_selector=os.environ.get("YT_DLP_FORMAT", "best[ext=mp4]/best"), metadata=metadata)
+            check = client.check(
+                creator_id=metadata.creator_id, external_id=metadata.external_id,
+                canonical_url=metadata.canonical_url, estimated_size=metadata.estimated_size,
+                view_count=metadata.raw.get("view_count"), published_at=metadata.published_at,
+            )
+        except Exception as error:
+            print(f"candidate_check_failed={metadata.external_id}:{type(error).__name__}", file=sys.stderr)
+            continue
+        if check.get("blocked"):
+            print(f"candidate_skipped={metadata.external_id}:{check.get('error', 'blocked')}", file=sys.stderr)
+            continue
+        if check.get("duplicate"):
+            continue
+        selected.append(metadata)
+        if len(selected) >= max_items:
+            break
+    if not selected:
+        print(json.dumps({"ok": True, "selected": 0, "reason": "no_new_candidates_meeting_filters_and_authorization"}))
+        return 0
+    format_selector = "bestvideo[height<=720][height>=360]+bestaudio/best[height<=720][height>=360]"
+    failures = 0
+    for metadata in selected:
+        try:
+            process_one(
+                metadata.canonical_url, adapter=adapter, max_bytes=max_bytes,
+                allowlist=allowlist, format_selector=format_selector, metadata=metadata,
+            )
         except Exception as error:
             failures += 1
-            print(f"item_failed={type(error).__name__}: {error}", file=sys.stderr)
+            print(f"item_failed={metadata.external_id}:{type(error).__name__}: {error}", file=sys.stderr)
+    print(json.dumps({"ok": failures == 0, "selected": len(selected), "failed": failures}))
     return 1 if failures else 0
 
 

@@ -1,0 +1,87 @@
+from __future__ import annotations
+
+from contextlib import AbstractContextManager
+from datetime import datetime, timezone
+
+import pytest
+
+from processor.source.discovery import DiscoveryConfig, discover_video_urls, find_popular_recent
+from processor.source.pornhub import MediaMetadata, SourceRejected
+
+
+class FakeYDL(AbstractContextManager):
+    def __init__(self, options, listings):
+        self.listings = listings
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def extract_info(self, url, download=False):
+        return {"entries": self.listings[url]}
+
+
+def factory_for(listings):
+    return lambda options: FakeYDL(options, listings)
+
+
+def test_discovery_scans_multiple_public_lists_and_deduplicates():
+    urls = ("https://www.pornhub.com/video?o=mr", "https://www.pornhub.com/video?o=mv")
+    listings = {
+        urls[0]: [{"id": "a"}, {"id": "b"}],
+        urls[1]: [{"id": "b"}, {"id": "c"}],
+    }
+    config = DiscoveryConfig(max_results=2, max_scan=4, discovery_urls=urls)
+    found = discover_video_urls(config, ydl_factory=factory_for(listings))
+    assert found == [
+        "https://www.pornhub.com/view_video.php?viewkey=a",
+        "https://www.pornhub.com/view_video.php?viewkey=b",
+        "https://www.pornhub.com/view_video.php?viewkey=c",
+    ]
+
+
+def test_discovery_rejects_non_pornhub_listing():
+    config = DiscoveryConfig(discovery_urls=("https://example.com/video",))
+    with pytest.raises(SourceRejected):
+        discover_video_urls(config, ydl_factory=factory_for({}))
+
+
+class FakeAdapter:
+    def __init__(self, infos):
+        self.infos = infos
+
+    def inspect(self, url):
+        info = self.infos[url]
+        return MediaMetadata(
+            external_id=info["id"], canonical_url=url, title=info["title"], creator_id="creator",
+            description=None, published_at=info.get("upload_date"), duration_seconds=None,
+            quality="720p", mime_type="video/mp4", estimated_size=None, raw=info,
+        )
+
+
+def test_popular_recent_filters_then_ranks_candidates():
+    listing = "https://www.pornhub.com/video?o=mr"
+    candidates = [{"id": key} for key in ("high", "low", "old", "private", "low_quality")]
+    urls = {key: f"https://www.pornhub.com/view_video.php?viewkey={key}" for key in ("high", "low", "old", "private", "low_quality")}
+    infos = {
+        urls["high"]: {"id": "high", "title": "High", "view_count": 90000, "upload_date": "20260625", "formats": [{"height": 720}]},
+        urls["low"]: {"id": "low", "title": "Low", "view_count": 50000, "upload_date": "20260625", "formats": [{"height": 360}]},
+        urls["old"]: {"id": "old", "title": "Old", "view_count": 900000, "upload_date": "20260501", "formats": [{"height": 720}]},
+        urls["private"]: {"id": "private", "title": "Private", "view_count": 900000, "upload_date": "20260625", "availability": "subscriber_only", "formats": [{"height": 720}]},
+        urls["low_quality"]: {"id": "low_quality", "title": "Low quality", "view_count": 900000, "upload_date": "20260625", "formats": [{"height": 1080}]},
+    }
+    config = DiscoveryConfig(max_results=2, max_scan=5, discovery_urls=(listing,))
+    result = find_popular_recent(
+        FakeAdapter(infos), config, now=datetime(2026, 6, 30, tzinfo=timezone.utc),
+        ydl_factory=factory_for({listing: candidates}),
+    )
+    assert [item.external_id for item in result] == ["high", "low"]
+
+
+def test_minimum_views_and_recency_bounds_cannot_be_weakened():
+    with pytest.raises(ValueError):
+        DiscoveryConfig(min_views=1).validate()
+    with pytest.raises(ValueError):
+        DiscoveryConfig(max_age_days=31).validate()

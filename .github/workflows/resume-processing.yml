@@ -24,12 +24,14 @@ jobs:
       WORKER_BASE_URL: ${{ vars.WORKER_BASE_URL }}
       PROCESSOR_API_KEY: ${{ secrets.PROCESSOR_API_KEY }}
       STORAGE_CHANNEL_ID: ${{ vars.STORAGE_CHANNEL_ID }}
-      PORN_URLS: ${{ vars.PORN_URLS }}
+      PORN_DISCOVERY_URLS: ${{ vars.PORN_DISCOVERY_URLS }}
+      MIN_VIEWS: ${{ vars.MIN_VIEWS || '50000' }}
+      MAX_VIDEO_AGE_DAYS: ${{ vars.MAX_VIDEO_AGE_DAYS || '30' }}
+      MAX_DISCOVERY_SCAN: ${{ vars.MAX_DISCOVERY_SCAN || '100' }}
       PH_AUTHORIZED_CREATOR_IDS: ${{ vars.PH_AUTHORIZED_CREATOR_IDS }}
       MAX_MEDIA_BYTES: ${{ vars.MAX_MEDIA_BYTES || '1073741824' }}
       MAX_ITEMS_PER_RUN: ${{ vars.MAX_ITEMS_PER_RUN || '10' }}
       UPLOAD_TRANSPORT: mtproto
-      YT_DLP_FORMAT: ${{ vars.YT_DLP_FORMAT || 'best[ext=mp4]/best' }}
       MEDIA_CATEGORY: ${{ vars.MEDIA_CATEGORY || 'general' }}
       TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
       TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}

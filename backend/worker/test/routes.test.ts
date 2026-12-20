@@ -24,6 +24,15 @@ describe('HTTP security boundaries', () => {
     }), env);
     expect(response.status).toBe(401);
   });
+  it('rejects processor metadata outside the recent/popular discovery policy before database access', async () => {
+    const response = await worker.fetch(new Request('https://worker.test/internal/media/check', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'X-Processor-Key': 'processor-secret' },
+      body: JSON.stringify({ creator_id: 'creator', external_id: 'video',
+        canonical_url: 'https://www.pornhub.com/view_video.php?viewkey=video', view_count: 49999, published_at: '20261219' }),
+    }), env);
+    expect(response.status).toBe(422);
+    expect(await response.json()).toEqual({ error: 'popularity_or_recency_filter_failed' });
+  });
   it('rejects Bot API-backed archive records; storage uploads must use MTProto', async () => {
     const response = await worker.fetch(new Request('https://worker.test/internal/media/ingest', {
       method: 'POST', headers: { 'content-type': 'application/json', 'X-Processor-Key': 'processor-secret' },
