@@ -11,7 +11,7 @@
 
 ## وضعیت و محدودیت مهم
 
-کد، دیتابیس، workflowها و تست‌های محلی آماده‌اند. برای اتصال واقعی، یک‌بار باید حساب‌های Cloudflare، Telegram و GitHub تنظیم شوند (راهنمای کامل پایین همین فایل). تست زندهٔ تلگرام هنوز انجام نشده است. مسیر فایل‌های بالای ۵۰ مگابایت عمداً تا موفقیت تست MTProto خاموش است. هیچ سرویس پولی خودکار فعال نمی‌شود.
+تست‌های محلی آماده‌اند، اما تست زندهٔ Telegram هنوز انجام نشده است. فایل‌های بالای ۵۰ مگابایت در سقف کلی حجم مجازند؛ workflow جداگانهٔ `Telegram large-file smoke test` یک آزمون سریع و دستی برای سنجش مسیر ۵۱MB فراهم می‌کند. هیچ سرویس پولی خودکار فعال نمی‌شود.
 
 # راهنمای راه‌اندازی فارسی
 
@@ -19,8 +19,8 @@
 
 - مخزن برای **یک منبع: Pornhub** تنظیم شده است. ورودی‌ها URLهای مشخص‌شده در GitHub Variable هستند؛ خزندهٔ عمومیِ جست‌وجوی Pornhub وجود ندارد.
 - فقط URLهایی را ثبت کنید که مجوز مستند بازنشرشان را دارید و سن قانونی/رضایت افراد حاضر در محتوا را تأیید کرده‌اید. این ابزار از کوکی، ورود به Pornhub، دورزدن کنترل دسترسی، DRM یا محافظت محتوا استفاده نمی‌کند. اگر استخراج عمومی با `yt-dlp` کار نکرد، مورد متوقف می‌شود؛ محدودیت را دور نزنید.
-- در حالت پیش‌فرض هر رسانه نیازمند تأیید دستی ادمین است (`/approve ID`). تحویل فایل‌های بالای ۵۰ مگابایت نیز جداگانه غیرفعال است و تا موفقیت POC فعال نمی‌شود.
-- مسیر پردازش، فایل را فقط با MTProto حساب شخصیِ دارای مجوز به کانال خصوصی آرشیو آپلود می‌کند؛ انتخاب `auto` یا Bot API در Processor رد می‌شود و Secret توکن ربات اصلاً به workflow پردازش داده نمی‌شود. ارسال خصوصی به کاربر هنوز با Bot API `copyMessage` انجام می‌شود، نه با آپلود مستقیم؛ تحویل >۵۰MB خاموش است تا مسیر واقعی MTProto → کانال خصوصی → `copyMessage` در POC بررسی شود. بنابراین اگر منظورتان «عدم استفاده از Bot API حتی برای کپی تحویل به کاربر» است، آن بخش هنوز پیاده‌سازی نشده است.
+- در حالت پیش‌فرض هر رسانه نیازمند تأیید دستی ادمین است (`/approve ID`). فایل‌های بالای ۵۰ مگابایت تا سقف کلی فایل وارد مسیر عادی می‌شوند؛ تست سریع جداگانه برای سنجش مسیر Telegram وجود دارد.
+- مسیر پردازش، فایل را فقط با MTProto حساب شخصیِ دارای مجوز به کانال خصوصی آرشیو آپلود می‌کند؛ انتخاب `auto` یا Bot API در Processor رد می‌شود و Secret توکن ربات اصلاً به workflow پردازش داده نمی‌شود. ارسال خصوصی به کاربر با Bot API `copyMessage` انجام می‌شود. فایل >۵۰MB قفل جداگانه ندارد؛ بااین‌حال رفتار واقعی Telegram برای انتقال بزرگ باید با تست زنده سنجیده شود و تضمین نشده است.
 - سقف runner استاندارد فعلاً ۱ GiB و شرط فضای آزاد `3 × اندازه فایل + 3 GiB` است. عدد آزاد واقعی را خود workflow با `df` می‌سنجد.
 - پیام‌های دریافت‌شده حذف می‌شوند، اما هدف ۲۰ ثانیه best-effort است؛ حذف از دستگاه کاربر یا کانال آرشیو را تضمین نمی‌کند.
 - هیچ سرویس پولی را فعال نکنید. اگر Cloudflare/GitHub درخواست ارتقای پولی کرد، متوقف شوید و سهمیه‌ها را بررسی کنید.
@@ -136,7 +136,7 @@ Secret webhook header توسط Worker بررسی می‌شود. توکن را د
 | نام | مقدار |
 |---|---|
 | `PROCESSOR_API_KEY` | همان مقدار Secret سمت Worker |
-| `TELEGRAM_BOT_TOKEN` | توکن BotFather؛ برای Worker و POC copyMessage، جدا از نشست MTProto؛ به workflow آپلود داده نمی‌شود |
+| `TELEGRAM_BOT_TOKEN` | توکن BotFather؛ برای Worker و workflow تست سریع، نه workflow پردازش محتوا |
 | `TELEGRAM_API_ID` | API ID عددی MTProto |
 | `TELEGRAM_API_HASH` | API hash MTProto |
 | `TELEGRAM_MT_SESSION` | نشست حساب آپلودکننده |
@@ -148,6 +148,7 @@ Secret webhook header توسط Worker بررسی می‌شود. توکن را د
 |---|---|
 | `WORKER_BASE_URL` | `https://<worker>.<account>.workers.dev` |
 | `STORAGE_CHANNEL_ID` | شناسهٔ عددی کانال خصوصی |
+| `TELEGRAM_TEST_RECIPIENT_ID` | شناسهٔ عددی گیرندهٔ آزمایشی؛ گیرنده باید قبلاً ربات را `/start` کرده باشد |
 | `PORN_URLS` | هر خط یک URL صریح و مجاز Pornhub |
 | `PH_AUTHORIZED_CREATOR_IDS` | Creator IDهای استخراج‌شده و از قبل تأییدشده، جداشده با کاما |
 | `MAX_MEDIA_BYTES` | `1073741824` برای سقف اولیهٔ ۱ GiB |
@@ -162,25 +163,25 @@ Secret webhook header توسط Worker بررسی می‌شود. توکن را د
 
 `PH_AUTHORIZED_CREATOR_IDS` و رکورد `/authorize` هر دو باید منطبق باشند؛ هیچ‌کدام جای بررسی واقعی حقوق را نمی‌گیرد. برای اجرای دستی: Actions → Authorized Pornhub media processing → Run workflow.
 
-## ۶) اجرای POC بزرگ‌فایل
+## ۶) تست سریع فایل بالای ۵۰MB
 
-از فایل مصنوعی یا رسانه‌ای که مجوز کامل تست آن را دارید استفاده کنید؛ فایل را در Git/Artifact آپلود نکنید. در runner یا دستگاه مورداعتماد، فایل بالای ۵۰,۰۰۰,۰۰۰ بایت بسازید؛ مثال فایل تصادفی ۵۵ MiB:
+برای سنجش سریع مسیر Telegram، workflow دستی **Telegram large-file smoke test** یک فایل مصنوعی ۵۱٬۰۰۰٬۰۰۱ بایتی می‌سازد، با MTProto در کانال آرشیو می‌گذارد و با Bot API `copyMessage` به گیرندهٔ آزمایشی می‌فرستد. دانلود دوباره و checksum انجام نمی‌شود تا تست سریع‌تر باشد؛ سقف اجرا ۲۰ دقیقه است.
+
+در Environment `telegram-processing` این موارد لازم‌اند:
+- Secrets: `TELEGRAM_API_ID`، `TELEGRAM_API_HASH`، `TELEGRAM_MT_SESSION`، `TELEGRAM_BOT_TOKEN`.
+- Variables: `STORAGE_CHANNEL_ID`، `TELEGRAM_TEST_RECIPIENT_ID`.
+- ربات و حساب آپلودکننده به کانال آرشیو دسترسی داشته باشند؛ گیرندهٔ خصوصی قبلاً به ربات `/start` داده باشد.
+
+در GitHub بروید به **Actions → Telegram large-file smoke test → Run workflow**. نتیجهٔ موفق یعنی MTProto این فایل را در کانال گذاشته و Bot API درخواست کپی رسانه را پذیرفته است؛ این آزمون checksum، همهٔ اندازه‌ها تا ۱ GiB یا تضمین عمومی Telegram را ثابت نمی‌کند. در پایان فایل‌های تست پاک می‌شوند، تا جایی که Telegram اجازه دهد. این تست باید بعد از ادغام workflow در شاخهٔ پیش‌فرض در فهرست Actions ظاهر شود.
+
+برای تست کامل‌تر و کندتر با دانلود گیرنده و checksum، اسکریپت محلی موجود است. فایل مصنوعی >۵۰٬۰۰۰٬۰۰۰ بایت بسازید و Secret جداگانهٔ `TELEGRAM_TEST_RECEIVER_SESSION` را هم آماده کنید:
 
 ```bash
 dd if=/dev/urandom of=/tmp/aphd-poc-55m.bin bs=1M count=55 status=progress
-```
-
-متغیرهای POC را در **محیط امن و فقط برای اجرا** بگذارید: `TELEGRAM_API_ID`، `TELEGRAM_API_HASH`، `TELEGRAM_MT_SESSION`، `TELEGRAM_TEST_RECEIVER_SESSION`، `TELEGRAM_BOT_TOKEN`، `STORAGE_CHANNEL_ID`، `TELEGRAM_TEST_RECIPIENT_ID` و `TELEGRAM_BOT_USERNAME`.
-
-گیرنده باید قبلاً Bot را `/start` کرده باشد. سپس:
-
-```bash
 python processor/large_file_poc.py /tmp/aphd-poc-55m.bin
 ```
 
-اسکریپت: با MTProto به کانال خصوصی آپلود می‌کند، با Bot API `copyMessage` به گیرنده می‌فرستد، با **MTProto client گیرنده** فایل را دوباره می‌خواند و SHA-256 را مقایسه می‌کند، سپس پیام گیرنده را با Bot API حذف می‌کند و تلاش می‌کند پیام آرشیو را هم پاک کند. موفقیت فقط وقتی ثبت می‌شود که checksum برابر باشد و Telegram حذف پیام را تأیید کند.
-
-برای ماتریس POC، مرحله‌ای پیش بروید: ۵۵ MiB (MP4 و document)، ۵۱۲ MiB (MP4)، ۱ GiB (MKV/document). اجرای ۲ GiB فقط پس از سنجش فضای دیسک/زمان و موفقیت مراحل کوچک‌تر انجام شود. فعلاً `large_file_poc.py` یک ورودی را در هر اجرا آزمایش می‌کند؛ برای نوع‌های دیگر فایل، fixture و اجرا را جداگانه آماده کنید. Bot API `getFile` برای checksum این POC به‌کار نمی‌رود. پس از موفقیت ثبت‌شدهٔ POC، ادمین می‌تواند ` /set large_file_copy_enabled true` را اجرا کند؛ پیش از آن Worker هم ingest فایل >۵۰MB را رد می‌کند و کاربر نمی‌تواند آن را تحویل بگیرد.
+POCها اختیاری‌اند و قفل ۵۰MB نیست. سقف فایل همچنان `MAX_MEDIA_BYTES` است (حداکثر ۱ GiB روی runner استاندارد) و فضای آزاد واقعی می‌تواند سقف عملی را پایین بیاورد. تست زندهٔ این پروژه هنوز انجام نشده است.
 
 ## ۷) تست‌ها و اجرای محلی Worker
 
@@ -206,7 +207,6 @@ npx wrangler dev
 - `/set token_ttl_seconds 2592000`، `/set max_requests_per_hour 5`.
 - `/set manual_approval false` — غیرفعال‌کردن تأیید دستی؛ فقط با پذیرش ریسک حقوقی/عملیاتی.
 - `/set max_media_bytes 1073741824` — Worker سقف را نیز کنترل می‌کند.
-- `/set large_file_copy_enabled true` — فقط پس از POC موفق و ثبت نتیجه.
 - `/disable_creator CREATOR_ID` — غیرفعال‌کردن Creator.
 - `/retry_job ID` — تلاش دوباره برای job پردازشی که پس از چند خطا متوقف شده است.
 
@@ -224,7 +224,7 @@ npx wrangler dev
 
 | نام | محل | توضیح |
 |---|---|---|
-| `TELEGRAM_BOT_TOKEN` | Worker Secret؛ فقط برای POC محلی نیز لازم است | فقط Bot API؛ هرگز MTProto session نیست و به workflow آپلود داده نمی‌شود |
+| `TELEGRAM_BOT_TOKEN` | Worker Secret و Environment Secret تست سریع | فقط Bot API؛ در workflow پردازش دوره‌ای استفاده نمی‌شود |
 | `TELEGRAM_WEBHOOK_SECRET` | Worker Secret | مقدار `secret_token` برای Webhook |
 | `TELEGRAM_ADMIN_ID` | Worker Secret | شناسهٔ عددی ادمین مجاز |
 | `PROCESSOR_API_KEY` | Worker Secret و GitHub Environment Secret | احراز endpoint داخلی پردازش |
@@ -234,6 +234,7 @@ npx wrangler dev
 | `TELEGRAM_TEST_RECEIVER_SESSION` | فقط POC Environment Secret | نشست گیرنده برای بررسی MTProto/SHA-256 |
 | `PUBLIC_CHANNEL_ID` | Worker Variable | کانال عمومی پیش‌نمایش |
 | `STORAGE_CHANNEL_ID` | Worker Variable و GitHub Environment Variable | کانال خصوصی آرشیو |
+| `TELEGRAM_TEST_RECIPIENT_ID` | GitHub Environment Variable | شناسهٔ عددی گیرندهٔ تست سریع >۵۰MB |
 | `TELEGRAM_BOT_USERNAME` | Worker Variable | نام bot بدون `@` |
 | `WORKER_BASE_URL` | GitHub Environment Variable | URL Worker |
 | `PORN_URLS` | GitHub Environment Variable | فهرست URLهای صریح؛ یک URL در هر خط |
@@ -245,4 +246,4 @@ npx wrangler dev
 
 ## وضعیت اعتبارسنجی
 
-آزمون‌های محلی بررسی می‌کنند: URL و Creator allowlist، اندازه و SHA-256، بودجهٔ فضای دیسک، ranking پایه، محدودیت Bot API، migration و constraints دیتابیس، رمزنگاری توکن و parsing پاسخ 429. این‌ها **جای تست end-to-end زنده را نمی‌گیرند**. تا زمانی که POC با حساب‌های واقعی با checksum برابر تمام نشود، تحویل فایل >۵۰ MB تأییدشده نیست.
+آزمون‌های محلی بررسی می‌کنند: URL و Creator allowlist، اندازه و SHA-256، بودجهٔ فضای دیسک، ranking پایه، محدودیت Bot API، migration و constraints دیتابیس، رمزنگاری توکن و parsing پاسخ 429. workflow تست سریع و تست کامل محلی، هر دو نیازمند اجرای زنده توسط شما هستند و نتیجهٔ این تست‌ها هنوز در پروژه ثبت نشده است. مجازبودن اندازهٔ >۵۰MB به معنی تضمین پذیرش Telegram نیست.

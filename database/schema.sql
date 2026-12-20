@@ -185,7 +185,6 @@ INSERT INTO categories (slug, name) VALUES ('general', 'General');
 INSERT INTO system_settings (key, value_json) VALUES
   ('system_enabled', 'true'),
   ('manual_approval', 'true'),
-  ('large_file_copy_enabled', 'false'),
   ('publishing_paused', 'false'),
   ('preview_enabled', 'true'),
   ('private_delivery_enabled', 'true'),

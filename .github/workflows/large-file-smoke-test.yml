@@ -1,0 +1,35 @@
+name: Telegram large-file smoke test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: telegram-processing
+    env:
+      TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+      TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+      TELEGRAM_MT_SESSION: ${{ secrets.TELEGRAM_MT_SESSION }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      STORAGE_CHANNEL_ID: ${{ vars.STORAGE_CHANNEL_ID }}
+      TELEGRAM_TEST_RECIPIENT_ID: ${{ vars.TELEGRAM_TEST_RECIPIENT_ID }}
+      POC_DELETE_AFTER_SECONDS: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install smoke-test dependencies
+        run: python -m pip install --disable-pip-version-check 'Telethon>=1.42.0' 'requests>=2.32.3'
+      - name: Create a synthetic 51 MB file
+        run: truncate -s 51000001 /tmp/aphd-smoke-51mb.bin
+      - name: Test MTProto upload and Bot API copy
+        run: python processor/large_file_poc.py --quick /tmp/aphd-smoke-51mb.bin
+      - name: Remove synthetic test file
+        if: always()
+        run: rm -f /tmp/aphd-smoke-51mb.bin
