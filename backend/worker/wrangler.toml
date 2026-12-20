@@ -7,14 +7,14 @@ compatibility_flags = ["nodejs_compat"]
 enabled = true
 
 [vars]
-TELEGRAM_BOT_USERNAME = "NoushabeBot"
-PUBLIC_CHANNEL_ID = "-1005880461064"
-STORAGE_CHANNEL_ID = "-1005698512205"
+TELEGRAM_BOT_USERNAME = "CHANGE_ME_bot"
+PUBLIC_CHANNEL_ID = "CHANGE_ME_PUBLIC_CHANNEL_ID"
+STORAGE_CHANNEL_ID = "CHANGE_ME_PRIVATE_STORAGE_CHANNEL_ID"
 
 [[d1_databases]]
 binding = "DB"
 database_name = "aphd-media"
-database_id = "24e54cf8-6ed9-4758-a246-dd00983345f8"
+database_id = "REPLACE_WITH_CLOUDFLARE_D1_DATABASE_ID"
 migrations_dir = "../../database/migrations"
 
 [[queues.producers]]
