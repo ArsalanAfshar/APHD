@@ -139,22 +139,26 @@ def _published_date(value: str | None) -> date | None:
         return None
 
 
-def find_popular_recent(
+def find_popular_recent_from_urls(
     adapter: PornhubAdapter,
+    urls: Iterable[str],
     config: DiscoveryConfig,
     *,
     now: datetime | None = None,
-    ydl_factory: Callable[..., Any] = yt_dlp.YoutubeDL,
 ) -> list[MediaMetadata]:
-    """Inspect bounded listing candidates, enforce view/date/quality filters, rank by views."""
+    """Inspect an already-discovered bounded URL set and enforce all media filters."""
     config.validate()
     today = (now or datetime.now(timezone.utc)).date()
-    urls = discover_video_urls(config, ydl_factory=ydl_factory)
     inspected: dict[str, MediaMetadata] = {}
-    for url in urls:
+    inspection_failures = 0
+    last_error: Exception | None = None
+    bounded_urls = list(urls)[: config.max_scan]
+    for url in bounded_urls:
         try:
             metadata = adapter.inspect(url)
-        except Exception:
+        except Exception as error:
+            inspection_failures += 1
+            last_error = error
             continue
         if metadata.external_id in inspected:
             continue
@@ -179,9 +183,27 @@ def find_popular_recent(
         ):
             continue
         inspected[metadata.external_id] = metadata
+    if not inspected and inspection_failures and last_error is not None:
+        raise SourceRejected(
+            f"yt-dlp could not inspect any of {len(bounded_urls)} browser-discovered URLs; "
+            f"last error: {type(last_error).__name__}: {last_error}"
+        )
     ranked = sorted(
         inspected.values(),
         key=lambda item: (int(item.raw.get("view_count") or 0), item.published_at or ""),
         reverse=True,
     )
     return ranked[: config.max_results]
+
+
+def find_popular_recent(
+    adapter: PornhubAdapter,
+    config: DiscoveryConfig,
+    *,
+    now: datetime | None = None,
+    ydl_factory: Callable[..., Any] = yt_dlp.YoutubeDL,
+) -> list[MediaMetadata]:
+    """Discover listing URLs, enforce filters, and rank recent popular media."""
+    config.validate()
+    urls = discover_video_urls(config, ydl_factory=ydl_factory)
+    return find_popular_recent_from_urls(adapter, urls, config, now=now)
