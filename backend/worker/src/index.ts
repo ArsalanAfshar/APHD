@@ -13,7 +13,7 @@ interface ScheduledController { scheduledTime: number; cron: string }
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' };
 const MAX_TOKEN_LENGTH = 64;
 const SETTING_KEYS = new Set([
-  'system_enabled', 'manual_approval', 'large_file_copy_enabled', 'publishing_paused', 'preview_enabled', 'private_delivery_enabled',
+  'system_enabled', 'manual_approval', 'publishing_paused', 'preview_enabled', 'private_delivery_enabled',
   'deletion_seconds', 'token_ttl_seconds', 'max_requests_per_hour', 'reusable_tokens',
   'allow_repeat_media', 'max_media_bytes',
 ]);
@@ -75,12 +75,12 @@ async function handleAdmin(env: Env, user: TgUser, chatId: number, text: string)
   if (command === '/set') {
     const [key, raw] = args;
     if (!key || raw === undefined || !SETTING_KEYS.has(key)) {
-      await respondTelegram(env, chatId, 'کلید/مقدار نامعتبر است. کلیدهای مجاز: deletion_seconds, token_ttl_seconds, max_requests_per_hour, max_media_bytes, reusable_tokens, allow_repeat_media, large_file_copy_enabled, preview_enabled, private_delivery_enabled, system_enabled');
+      await respondTelegram(env, chatId, 'کلید/مقدار نامعتبر است. کلیدهای مجاز: deletion_seconds, token_ttl_seconds, max_requests_per_hour, max_media_bytes, reusable_tokens, allow_repeat_media, preview_enabled, private_delivery_enabled, system_enabled');
       return;
     }
     let value: unknown;
     const boolValue = parseBoolean(raw);
-    if (['system_enabled', 'manual_approval', 'large_file_copy_enabled', 'preview_enabled', 'private_delivery_enabled', 'reusable_tokens', 'allow_repeat_media'].includes(key)) {
+    if (['system_enabled', 'manual_approval', 'preview_enabled', 'private_delivery_enabled', 'reusable_tokens', 'allow_repeat_media'].includes(key)) {
       if (boolValue === null) { await respondTelegram(env, chatId, 'برای این تنظیم true یا false وارد کنید.'); return; }
       value = boolValue;
     } else {
@@ -192,10 +192,6 @@ async function handleStart(env: Env, update: TgUpdate, message: TgMessage) {
     await audit(env, 'token_denied', user.id, 'token');
     return;
   }
-  if ((record.byte_size ?? 0) > 50_000_000 && !(await setting(env, 'large_file_copy_enabled', false))) {
-    await respondTelegram(env, message.chat.id, 'تحویل فایل‌های بالای ۵۰ مگابایت هنوز فعال نشده؛ ابتدا POC واقعی MTProto و copyMessage باید موفق شود.');
-    return;
-  }
   const perHour = await setting(env, 'max_requests_per_hour', 5);
   const recent = await env.DB.prepare("SELECT COUNT(*) AS n FROM delivery_requests WHERE user_telegram_id=? AND requested_at >= datetime('now', '-1 hour') AND status NOT IN ('denied')")
     .bind(user.id).first<{ n: number }>();
@@ -264,7 +260,6 @@ async function handleSourceCheck(request: Request, env: Env): Promise<Response> 
   if (input.estimated_size !== undefined && (!Number.isSafeInteger(input.estimated_size) || input.estimated_size <= 0)) return json({ error: 'invalid_size' }, 400);
   const cap = await setting(env, 'max_media_bytes', 1073741824);
   if (input.estimated_size && input.estimated_size > cap) return json({ error: 'media_too_large', max_bytes: cap }, 413);
-  if ((input.estimated_size ?? 0) > 50_000_000 && !(await setting(env, 'large_file_copy_enabled', false))) return json({ error: 'large_file_poc_required' }, 409);
   if (input.sha256 && !/^[a-f0-9]{64}$/i.test(input.sha256)) return json({ error: 'invalid_sha256' }, 400);
   const existing = await env.DB.prepare(`SELECT id, status FROM media WHERE (source_id=? AND external_id=?)
       OR (? IS NOT NULL AND sha256=?) LIMIT 1`).bind(source.id, input.external_id, input.sha256 ?? null, input.sha256?.toLowerCase() ?? null)
@@ -337,8 +332,6 @@ async function handleIngest(request: Request, env: Env): Promise<Response> {
   if (input.telegram_storage_chat_id !== Number(env.STORAGE_CHANNEL_ID)) return json({ error: 'unexpected_storage_channel' }, 403);
   const allowedBytes = await setting(env, 'max_media_bytes', 1073741824);
   if (input.byte_size > allowedBytes) return json({ error: 'media_too_large', max_bytes: allowedBytes }, 413);
-  const largeCopyEnabled = await setting(env, 'large_file_copy_enabled', false);
-  if (input.byte_size > 50_000_000 && !largeCopyEnabled) return json({ error: 'large_file_poc_required', message: 'Large-file Bot API copy path is disabled until its end-to-end POC passes' }, 409);
   const source = await env.DB.prepare("SELECT id FROM sources WHERE adapter_key='pornhub' AND creator_id=? AND enabled=1 AND redistribution_confirmed=1")
     .bind(input.creator_id).first<{ id: number }>();
   if (!source) { await audit(env, 'ingest_source_denied', null, 'source', input.creator_id); return json({ error: 'source_not_authorized' }, 403); }
