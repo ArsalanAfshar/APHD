@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aphd-processor"
+version = "0.1.0"
+description = "Authorized Pornhub media processing pipeline for APHD"
+requires-python = ">=3.12"
+dependencies = [
+  "yt-dlp>=2025.1.15",
+  "Telethon>=1.42.0",
+  "requests>=2.32.3",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.3.4", "responses>=0.25.3"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"

@@ -1,0 +1,1 @@
+"""Telegram upload transport adapters."""

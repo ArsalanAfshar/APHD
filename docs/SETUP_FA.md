@@ -1,0 +1,233 @@
+# راهنمای راه‌اندازی فارسی
+
+## ۰) نکات پیش از راه‌اندازی
+
+- مخزن برای **یک منبع: Pornhub** تنظیم شده است. ورودی‌ها URLهای مشخص‌شده در GitHub Variable هستند؛ خزندهٔ عمومیِ جست‌وجوی Pornhub وجود ندارد.
+- فقط URLهایی را ثبت کنید که مجوز مستند بازنشرشان را دارید و سن قانونی/رضایت افراد حاضر در محتوا را تأیید کرده‌اید. این ابزار از کوکی، ورود به Pornhub، دورزدن کنترل دسترسی، DRM یا محافظت محتوا استفاده نمی‌کند. اگر استخراج عمومی با `yt-dlp` کار نکرد، مورد متوقف می‌شود؛ محدودیت را دور نزنید.
+- در حالت پیش‌فرض هر رسانه نیازمند تأیید دستی ادمین است (`/approve ID`). تحویل فایل‌های بالای ۵۰ مگابایت نیز جداگانه غیرفعال است و تا موفقیت POC فعال نمی‌شود.
+- مسیر پردازش، فایل را فقط با MTProto حساب شخصیِ دارای مجوز به کانال خصوصی آرشیو آپلود می‌کند؛ انتخاب `auto` یا Bot API در Processor رد می‌شود و Secret توکن ربات اصلاً به workflow پردازش داده نمی‌شود. ارسال خصوصی به کاربر هنوز با Bot API `copyMessage` انجام می‌شود، نه با آپلود مستقیم؛ تحویل >۵۰MB خاموش است تا مسیر واقعی MTProto → کانال خصوصی → `copyMessage` در POC بررسی شود. بنابراین اگر منظورتان «عدم استفاده از Bot API حتی برای کپی تحویل به کاربر» است، آن بخش هنوز پیاده‌سازی نشده است.
+- سقف runner استاندارد فعلاً ۱ GiB و شرط فضای آزاد `3 × اندازه فایل + 3 GiB` است. عدد آزاد واقعی را خود workflow با `df` می‌سنجد.
+- پیام‌های دریافت‌شده حذف می‌شوند، اما هدف ۲۰ ثانیه best-effort است؛ حذف از دستگاه کاربر یا کانال آرشیو را تضمین نمی‌کند.
+- هیچ سرویس پولی را فعال نکنید. اگر Cloudflare/GitHub درخواست ارتقای پولی کرد، متوقف شوید و سهمیه‌ها را بررسی کنید.
+
+## ۱) ساخت ربات و کانال‌های تلگرام
+
+1. با `@BotFather` یک bot بسازید و **توکن را فقط به‌عنوان Secret** نگه دارید.
+2. یک کانال عمومی برای پیش‌نمایش بسازید. Bot را administrator کنید و اجازهٔ انتشار پیام بدهید.
+3. یک کانال خصوصی برای نگهداری فایل بسازید. حساب MTProto آپلودکننده را administrator کنید و اجازهٔ پست بدهید. Bot را هم administrator کنید تا بتواند پیام ذخیره‌شده را در `copyMessage` بخواند.
+4. از BotFather نام کاربری bot را بردارید، بدون `@`.
+5. شناسهٔ عددی ادمین سیستم را بردارید (نه username).
+6. پیش از POC، از حساب گیرنده یک بار به bot پیام `/start` بدهید؛ bot نمی‌تواند گفت‌وگوی خصوصیِ شروع‌نشده را آغاز کند.
+7. تنظیم محافظت محتوا/«Restrict saving content» کانال آرشیو را خاموش نگه دارید؛ بات نباید محدودیت کانال را دور بزند.
+
+## ۲) آماده‌سازی MTProto
+
+1. از پورتال رسمی `my.telegram.org`، برای یک Telegram application مقدار `api_id` و `api_hash` بگیرید.
+2. روی دستگاه مورداعتماد خودتان، نه در Actions، محیط Python 3.12 بسازید و Telethon را نصب کنید:
+
+   ```bash
+   python -m venv .venv
+   . .venv/bin/activate
+   pip install 'Telethon>=1.42.0'
+   ```
+
+3. `TELEGRAM_API_ID` و `TELEGRAM_API_HASH` را موقتاً در محیط محلی بگذارید و اجرا کنید:
+
+   ```bash
+   python processor/create_mtproto_session.py
+   ```
+
+4. شماره، کد ورود و در صورت نیاز رمز دومرحله‌ای را فقط در ترمینال محلی وارد کنید. رشتهٔ Session خروجی، **اعتبارنامهٔ کامل حساب** است: آن را در چت، issue، log یا Git نگذاشته و به هیچ‌کس نفرستید.
+5. برای POC، یک نشست MTProto جداگانه برای حساب گیرنده هم ایجاد کنید؛ آن را با Secret `TELEGRAM_TEST_RECEIVER_SESSION` ثبت کنید.
+6. بهتر است حساب آپلودکننده اختصاصی باشد و فقط به کانال خصوصی ذخیره‌سازی دسترسی داشته باشد. هرگز نشست شخصی اصلی را در مخزن عمومی نگه ندارید.
+
+## ۳) Cloudflare Worker، D1 و Queues
+
+از ریشهٔ مخزن:
+
+```bash
+cd backend/worker
+npm install
+npx wrangler login
+npx wrangler d1 create aphd-media
+```
+
+شناسهٔ D1 را در `backend/worker/wrangler.toml` به‌جای `REPLACE_WITH_CLOUDFLARE_D1_DATABASE_ID` قرار دهید. در همان فایل مقدار `TELEGRAM_BOT_USERNAME`، `PUBLIC_CHANNEL_ID` و `STORAGE_CHANNEL_ID` را تنظیم کنید. شناسهٔ کانال‌ها باید عددی (برای کانال معمولاً با `-100` شروع می‌شود) باشد.
+
+صف‌ها و DLQها را بسازید:
+
+```bash
+npx wrangler queues create aphd-delivery
+npx wrangler queues create aphd-delete
+npx wrangler queues create aphd-delivery-dlq
+npx wrangler queues create aphd-delete-dlq
+```
+
+سپس migration را روی D1 اجرا کنید:
+
+```bash
+npx wrangler d1 migrations apply aphd-media --remote
+```
+
+مقادیر حساس را به‌صورت Cloudflare Secrets ثبت کنید (از مقدار نمونه استفاده نکنید):
+
+```bash
+npx wrangler secret put TELEGRAM_BOT_TOKEN
+npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+npx wrangler secret put TELEGRAM_ADMIN_ID
+npx wrangler secret put PROCESSOR_API_KEY
+npx wrangler secret put TOKEN_ENCRYPTION_KEY
+```
+
+مقادیر تصادفی را محلی بسازید; آن‌ها را داخل مخزن ننویسید:
+
+```bash
+openssl rand -hex 32   # برای TELEGRAM_WEBHOOK_SECRET و PROCESSOR_API_KEY، جداگانه
+openssl rand -hex 32   # TOKEN_ENCRYPTION_KEY: دقیقاً ۶۴ رقم hex
+```
+
+در Cloudflare برای Worker هم Variables تنظیم کنید: `TELEGRAM_BOT_USERNAME`، `PUBLIC_CHANNEL_ID`، `STORAGE_CHANNEL_ID`. مقدارهای Variables در `wrangler.toml` placeholder هستند؛ پیش از deploy حتماً عوضشان کنید.
+
+Deploy و سلامت:
+
+```bash
+npx wrangler deploy
+curl https://<worker-name>.<account>.workers.dev/health
+```
+
+در صورت درخواست plan پولی برای Queue یا هر binding، این راهنما را متوقف کنید؛ ارتقای خودکار نکنید.
+
+## ۴) تنظیم Webhook تلگرام
+
+پس از deploy، URL Worker را روی BotFather/Telegram تنظیم کنید. در ترمینال امن، متغیرهای `TELEGRAM_BOT_TOKEN` و `TELEGRAM_WEBHOOK_SECRET` را export کنید و اجرا کنید:
+
+```bash
+curl --fail --silent --show-error \
+  --data-urlencode "url=https://<worker-name>.<account>.workers.dev/telegram/webhook" \
+  --data-urlencode "secret_token=$TELEGRAM_WEBHOOK_SECRET" \
+  "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook"
+```
+
+Secret webhook header توسط Worker بررسی می‌شود. توکن را در URL ذخیره‌شده در مستندات عمومی یا log قرار ندهید.
+
+## ۵) GitHub Actions و Secrets
+
+در GitHub، یک Environment به نام `telegram-processing` بسازید. دسترسی به آن را به افراد قابل اعتماد محدود کنید و Secretها را در سطح همین Environment ثبت کنید. مخزن خصوصی توصیه می‌شود؛ workflow پردازش هفتگی/دستی است و workflow بازیابی هر ساعت اجرا می‌شود؛ هیچ‌کدام روی `pull_request` اجرا نمی‌شوند. زمان هر job روی ۳۵۰ دقیقه تنظیم شده تا قبل از سقف تقریبی ۶ساعته تمام شود.
+
+**بازیابی پس از توقف Actions:** وضعیت کارها در D1 می‌ماند، نه روی runner. هر رسانهٔ تکمیل‌شده با شناسهٔ منبع و SHA-256 دوباره آپلود/منتشر نمی‌شود. اگر runner وسط یک فایل متوقف شود، فایل موقت همان runner از بین می‌رود و در اجرای بعدی از منبع دوباره دانلود می‌شود؛ اما لازم نیست Secrets یا تنظیمات را دوباره وارد کنید. lease کار بعد از ۶ ساعت منقضی می‌شود و اجرای ساعتی بعدی آن را دوباره claim می‌کند. workflow زمان‌بندی‌شدهٔ GitHub فقط بعد از قرارگرفتن workflowها روی شاخهٔ پیش‌فرض مخزن اجرا می‌شود؛ روی شاخهٔ فعلی می‌توانید از `workflow_dispatch` برای تست دستی استفاده کنید.
+
+**Environment secrets:**
+
+| نام | مقدار |
+|---|---|
+| `PROCESSOR_API_KEY` | همان مقدار Secret سمت Worker |
+| `TELEGRAM_BOT_TOKEN` | توکن BotFather؛ برای Worker و POC copyMessage، جدا از نشست MTProto؛ به workflow آپلود داده نمی‌شود |
+| `TELEGRAM_API_ID` | API ID عددی MTProto |
+| `TELEGRAM_API_HASH` | API hash MTProto |
+| `TELEGRAM_MT_SESSION` | نشست حساب آپلودکننده |
+| `TELEGRAM_TEST_RECEIVER_SESSION` | فقط برای اجرای POC؛ نشست جداگانهٔ گیرنده |
+
+**Environment variables:**
+
+| نام | مقدار نمونه/کاربرد |
+|---|---|
+| `WORKER_BASE_URL` | `https://<worker>.<account>.workers.dev` |
+| `STORAGE_CHANNEL_ID` | شناسهٔ عددی کانال خصوصی |
+| `PORN_URLS` | هر خط یک URL صریح و مجاز Pornhub |
+| `PH_AUTHORIZED_CREATOR_IDS` | Creator IDهای استخراج‌شده و از قبل تأییدشده، جداشده با کاما |
+| `MAX_MEDIA_BYTES` | `1073741824` برای سقف اولیهٔ ۱ GiB |
+| `YT_DLP_FORMAT` | `best[ext=mp4]/best` |
+| `MEDIA_CATEGORY` | مثلاً `general` |
+
+مدیر سیستم باید برای هر Creator ID مجاز، از گفت‌وگوی خصوصی Bot دستور زیر را بفرستد و توضیح/شناسهٔ مدرک مجوز را ثبت کند:
+
+```text
+/authorize CREATOR_ID شرح_مدرک_مجوز_بازنشر
+```
+
+`PH_AUTHORIZED_CREATOR_IDS` و رکورد `/authorize` هر دو باید منطبق باشند؛ هیچ‌کدام جای بررسی واقعی حقوق را نمی‌گیرد. برای اجرای دستی: Actions → Authorized Pornhub media processing → Run workflow.
+
+## ۶) اجرای POC بزرگ‌فایل
+
+از فایل مصنوعی یا رسانه‌ای که مجوز کامل تست آن را دارید استفاده کنید؛ فایل را در Git/Artifact آپلود نکنید. در runner یا دستگاه مورداعتماد، فایل بالای ۵۰,۰۰۰,۰۰۰ بایت بسازید؛ مثال فایل تصادفی ۵۵ MiB:
+
+```bash
+dd if=/dev/urandom of=/tmp/aphd-poc-55m.bin bs=1M count=55 status=progress
+```
+
+متغیرهای POC را در **محیط امن و فقط برای اجرا** بگذارید: `TELEGRAM_API_ID`، `TELEGRAM_API_HASH`، `TELEGRAM_MT_SESSION`، `TELEGRAM_TEST_RECEIVER_SESSION`، `TELEGRAM_BOT_TOKEN`، `STORAGE_CHANNEL_ID`، `TELEGRAM_TEST_RECIPIENT_ID` و `TELEGRAM_BOT_USERNAME`.
+
+گیرنده باید قبلاً Bot را `/start` کرده باشد. سپس:
+
+```bash
+python processor/large_file_poc.py /tmp/aphd-poc-55m.bin
+```
+
+اسکریپت: با MTProto به کانال خصوصی آپلود می‌کند، با Bot API `copyMessage` به گیرنده می‌فرستد، با **MTProto client گیرنده** فایل را دوباره می‌خواند و SHA-256 را مقایسه می‌کند، سپس پیام گیرنده را با Bot API حذف می‌کند و تلاش می‌کند پیام آرشیو را هم پاک کند. موفقیت فقط وقتی ثبت می‌شود که checksum برابر باشد و Telegram حذف پیام را تأیید کند.
+
+برای ماتریس POC، مرحله‌ای پیش بروید: ۵۵ MiB (MP4 و document)، ۵۱۲ MiB (MP4)، ۱ GiB (MKV/document). اجرای ۲ GiB فقط پس از سنجش فضای دیسک/زمان و موفقیت مراحل کوچک‌تر انجام شود. فعلاً `large_file_poc.py` یک ورودی را در هر اجرا آزمایش می‌کند؛ برای نوع‌های دیگر فایل، fixture و اجرا را جداگانه آماده کنید. Bot API `getFile` برای checksum این POC به‌کار نمی‌رود. پس از موفقیت ثبت‌شدهٔ POC، ادمین می‌تواند ` /set large_file_copy_enabled true` را اجرا کند؛ پیش از آن Worker هم ingest فایل >۵۰MB را رد می‌کند و کاربر نمی‌تواند آن را تحویل بگیرد.
+
+## ۷) تست‌ها و اجرای محلی Worker
+
+```bash
+python -m pip install -r processor/requirements.txt
+python -m pytest -q
+cd backend/worker
+npm install
+npm test
+npm run typecheck
+npx wrangler dev
+```
+
+پیش از انتشار واقعی، در محیط تست Telegram وب‌هوک، Bot API مجاز و MTProto را جداگانه آزمایش کنید. unit tests و SQLite schema tests، تست زندهٔ Telegram/Cloudflare نیستند.
+
+## ۸) دستورات ادمین و عیب‌یابی
+
+- `/admin` — فهرست دستورات.
+- `/status` — شمارش رسانه، تحویل و taskهای حذف.
+- `/pause` و `/resume` — توقف/ادامهٔ انتشار.
+- `/approve ID` و `/reject ID` — تأیید دستی یا رد رسانه.
+- `/set deletion_seconds 20` — زمان هدف حذف (۵ ثانیه تا ۴۸ ساعت).
+- `/set token_ttl_seconds 2592000`، `/set max_requests_per_hour 5`.
+- `/set manual_approval false` — غیرفعال‌کردن تأیید دستی؛ فقط با پذیرش ریسک حقوقی/عملیاتی.
+- `/set max_media_bytes 1073741824` — Worker سقف را نیز کنترل می‌کند.
+- `/set large_file_copy_enabled true` — فقط پس از POC موفق و ثبت نتیجه.
+- `/disable_creator CREATOR_ID` — غیرفعال‌کردن Creator.
+- `/retry_job ID` — تلاش دوباره برای job پردازشی که پس از چند خطا متوقف شده است.
+
+**خطاهای رایج:**
+
+- `source_not_authorized`: Creator ID در D1 با `/authorize` ثبت نشده یا غیرفعال است.
+- آداپتر `Pornhub` را تشخیص نمی‌دهد/Creator ID ندارد: صفحه یا extractor تغییر کرده؛ مورد را رد کنید، به‌جای کوکی یا دورزدن، بررسی و اصلاح قانونی/فنی انجام شود.
+- `copyMessage` خطا می‌دهد: بررسی کنید Bot در کانال خصوصی administrator باشد، پیام آرشیو وجود داشته باشد و محتوای محافظت‌شده نباشد.
+- MTProto `not authorized`: نشست باید محلی تولید و به‌عنوان Secret درست ثبت شود؛ هیچ OTP/2FA را در Actions وارد نکنید.
+- `Insufficient runner disk`: `MAX_MEDIA_BYTES` را پایین بیاورید؛ runner بزرگ‌تر یا VPS تهیه نکنید مگر جداگانه و با تأیید هزینه.
+- حذف دیر شد: ۲۰ ثانیه تضمین نیست. D1 وضعیت task را بررسی کنید؛ خطاهای 429 طبق `retry_after` دوباره زمان‌بندی می‌شوند. `dead` نیازمند بررسی ادمین است.
+- انتشار `uncertain`: Bot API ممکن است پیام را پذیرفته باشد اما Worker پاسخ را در D1 ثبت نکرده باشد؛ برای جلوگیری از انتشار تکراری، خودکار دوباره منتشر نمی‌شود. کانال را دستی بررسی کنید.
+
+## متغیرها و اسرار
+
+| نام | محل | توضیح |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | Worker Secret؛ فقط برای POC محلی نیز لازم است | فقط Bot API؛ هرگز MTProto session نیست و به workflow آپلود داده نمی‌شود |
+| `TELEGRAM_WEBHOOK_SECRET` | Worker Secret | مقدار `secret_token` برای Webhook |
+| `TELEGRAM_ADMIN_ID` | Worker Secret | شناسهٔ عددی ادمین مجاز |
+| `PROCESSOR_API_KEY` | Worker Secret و GitHub Environment Secret | احراز endpoint داخلی پردازش |
+| `TOKEN_ENCRYPTION_KEY` | Worker Secret | ۳۲ بایت کلید AES-GCM به hex؛ token خام در D1 ذخیره نمی‌شود |
+| `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` | فقط GitHub Environment Secret | برنامهٔ MTProto |
+| `TELEGRAM_MT_SESSION` | فقط GitHub Environment Secret | نشست حساب آپلودکننده |
+| `TELEGRAM_TEST_RECEIVER_SESSION` | فقط POC Environment Secret | نشست گیرنده برای بررسی MTProto/SHA-256 |
+| `PUBLIC_CHANNEL_ID` | Worker Variable | کانال عمومی پیش‌نمایش |
+| `STORAGE_CHANNEL_ID` | Worker Variable و GitHub Environment Variable | کانال خصوصی آرشیو |
+| `TELEGRAM_BOT_USERNAME` | Worker Variable | نام bot بدون `@` |
+| `WORKER_BASE_URL` | GitHub Environment Variable | URL Worker |
+| `PORN_URLS` | GitHub Environment Variable | فهرست URLهای صریح؛ یک URL در هر خط |
+| `PH_AUTHORIZED_CREATOR_IDS` | GitHub Environment Variable | allowlist Creator IDهای Pornhub |
+| `MAX_MEDIA_BYTES` | GitHub Environment Variable | حداکثر حجم پردازش؛ پیش‌فرض 1 GiB |
+| `YT_DLP_FORMAT` | GitHub Environment Variable | انتخاب فرمت/کیفیت yt-dlp |
+| `MEDIA_CATEGORY` | GitHub Environment Variable | دستهٔ ثبت‌شده برای ورودی‌ها |
+| `MAX_ITEMS_PER_RUN` | GitHub Environment Variable | سقف URLهای هر اجرای workflow؛ پیش‌فرض ۱۰، حداکثر ۱۰۰ |
+
+## وضعیت اعتبارسنجی
+
+آزمون‌های محلی بررسی می‌کنند: URL و Creator allowlist، اندازه و SHA-256، بودجهٔ فضای دیسک، ranking پایه، محدودیت Bot API، migration و constraints دیتابیس، رمزنگاری توکن و parsing پاسخ 429. این‌ها **جای تست end-to-end زنده را نمی‌گیرند**. تا زمانی که POC با حساب‌های واقعی با checksum برابر تمام نشود، تحویل فایل >۵۰ MB تأییدشده نیست.

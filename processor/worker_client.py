@@ -1,0 +1,74 @@
+from __future__ import annotations
+
+import os
+
+import requests
+
+
+class WorkerClient:
+    def __init__(self, base_url: str | None = None, api_key: str | None = None):
+        self.base_url = (base_url or os.environ["WORKER_BASE_URL"]).rstrip("/")
+        self.api_key = api_key or os.environ["PROCESSOR_API_KEY"]
+
+    def check(self, *, creator_id: str, external_id: str, canonical_url: str, sha256: str | None = None, estimated_size: int | None = None) -> dict:
+        response = requests.post(
+            f"{self.base_url}/internal/media/check",
+            json={"creator_id": creator_id, "external_id": external_id, "canonical_url": canonical_url, "sha256": sha256, "estimated_size": estimated_size},
+            headers={"X-Processor-Key": self.api_key},
+            timeout=20,
+        )
+        if response.status_code in {409, 413}:
+            try:
+                detail = response.json()
+            except ValueError:
+                detail = {"error": "processing_blocked"}
+            return {"blocked": True, **detail}
+        if response.status_code >= 400:
+            raise RuntimeError(f"Worker source check rejected ({response.status_code}): {response.text[:300]}")
+        return response.json()
+
+    def claim_job(self, *, creator_id: str, external_id: str, canonical_url: str) -> dict:
+        response = requests.post(
+            f"{self.base_url}/internal/jobs/claim",
+            json={"creator_id": creator_id, "external_id": external_id, "canonical_url": canonical_url},
+            headers={"X-Processor-Key": self.api_key},
+            timeout=20,
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Worker job claim rejected ({response.status_code}): {response.text[:300]}")
+        return response.json()
+
+    def complete_job(self, job_id: int) -> None:
+        response = requests.post(
+            f"{self.base_url}/internal/jobs/complete",
+            json={"job_id": job_id},
+            headers={"X-Processor-Key": self.api_key},
+            timeout=20,
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Worker job completion rejected ({response.status_code})")
+
+    def fail_job(self, job_id: int, error: str) -> None:
+        response = requests.post(
+            f"{self.base_url}/internal/jobs/fail",
+            json={"job_id": job_id, "error": error[:300]},
+            headers={"X-Processor-Key": self.api_key},
+            timeout=20,
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Worker job failure update rejected ({response.status_code})")
+
+    def ingest(self, payload: dict) -> dict:
+        response = requests.post(
+            f"{self.base_url}/internal/media/ingest",
+            json=payload,
+            headers={"X-Processor-Key": self.api_key},
+            timeout=30,
+        )
+        if response.status_code >= 400:
+            try:
+                detail = response.json()
+            except ValueError:
+                detail = response.text[:500]
+            raise RuntimeError(f"Worker ingest rejected ({response.status_code}): {detail}")
+        return response.json()

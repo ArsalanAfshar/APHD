@@ -1,0 +1,66 @@
+name: Resume pending media jobs
+
+# GitHub Actions does not keep a worker alive. This scheduled runner re-reads D1-backed jobs
+# and safely skips finished/busy items. The workflow shares a concurrency group with the
+# weekly processor, so it cannot process the same source list at the same time.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aphd-media-processing
+  cancel-in-progress: false
+
+jobs:
+  resume:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    environment: telegram-processing
+    env:
+      WORKER_BASE_URL: ${{ vars.WORKER_BASE_URL }}
+      PROCESSOR_API_KEY: ${{ secrets.PROCESSOR_API_KEY }}
+      STORAGE_CHANNEL_ID: ${{ vars.STORAGE_CHANNEL_ID }}
+      PORN_URLS: ${{ vars.PORN_URLS }}
+      PH_AUTHORIZED_CREATOR_IDS: ${{ vars.PH_AUTHORIZED_CREATOR_IDS }}
+      MAX_MEDIA_BYTES: ${{ vars.MAX_MEDIA_BYTES || '1073741824' }}
+      MAX_ITEMS_PER_RUN: ${{ vars.MAX_ITEMS_PER_RUN || '10' }}
+      UPLOAD_TRANSPORT: mtproto
+      YT_DLP_FORMAT: ${{ vars.YT_DLP_FORMAT || 'best[ext=mp4]/best' }}
+      MEDIA_CATEGORY: ${{ vars.MEDIA_CATEGORY || 'general' }}
+      TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+      TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+      TELEGRAM_MT_SESSION: ${{ secrets.TELEGRAM_MT_SESSION }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check runner disk
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os, shutil
+          free = shutil.disk_usage('/').free
+          cap = int(os.environ['MAX_MEDIA_BYTES'])
+          required = 3 * cap + 3 * 1024**3
+          if cap <= 0 or cap > 1024**3 or free < required:
+              raise SystemExit(f'Runner disk preflight failed: free={free}, required={required}, cap={cap}')
+          print(f'Runner disk OK: {free} free bytes')
+          PY
+      - name: Install processor
+        run: python -m pip install --disable-pip-version-check -r processor/requirements.txt
+      - name: Resume unfinished work from D1 state
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if python -m processor.cli run; then exit 0; fi
+            if [ "$attempt" -lt 3 ]; then sleep $((attempt * 60)); fi
+          done
+          exit 1
+      - name: Clean temporary media
+        if: always()
+        run: rm -rf /tmp/aphd-media-* "$RUNNER_TEMP/aphd-media" || true

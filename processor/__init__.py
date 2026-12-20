@@ -1,0 +1,1 @@
+"""APHD authorized media processor."""
