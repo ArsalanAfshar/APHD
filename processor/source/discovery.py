@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 import yt_dlp
 
+from processor.source.cookies import cookiefile_from_env
 from processor.source.pornhub import MediaMetadata, PornhubAdapter, SourceRejected, validate_pornhub_url
 
 MIN_VIEWS_DEFAULT = 50_000
@@ -79,7 +80,7 @@ def _listing_entries(url: str, limit: int, ydl_factory: Callable[..., Any]) -> I
         "socket_timeout": 30,
         "retries": 1,
         "ignoreerrors": False,
-        "cookiefile": None,
+        "cookiefile": cookiefile_from_env(),
         "cookiesfrombrowser": None,
     }
     with ydl_factory(options) as ydl:

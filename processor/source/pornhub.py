@@ -6,6 +6,8 @@ from urllib.parse import urlparse
 
 import yt_dlp
 
+from processor.source.cookies import cookiefile_from_env
+
 
 class SourceRejected(ValueError):
     """The URL or source metadata did not meet the explicit authorization policy."""
@@ -38,7 +40,7 @@ def validate_pornhub_url(url: str) -> None:
 
 
 class PornhubAdapter:
-    """Metadata adapter for explicit, public Pornhub URLs. It never uses cookies or login sessions."""
+    """Metadata adapter; optionally reads a user-provided cookie file from its environment."""
 
     def __init__(self, timeout: int = 30):
         self.options = {
@@ -50,7 +52,7 @@ class PornhubAdapter:
             "retries": 2,
             "fragment_retries": 2,
             "ignoreerrors": False,
-            "cookiefile": None,
+            "cookiefile": cookiefile_from_env(),
             "cookiesfrombrowser": None,
         }
 

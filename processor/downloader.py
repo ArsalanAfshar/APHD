@@ -5,6 +5,7 @@ from pathlib import Path
 
 import yt_dlp
 
+from processor.source.cookies import cookiefile_from_env
 from processor.source.pornhub import MediaMetadata
 
 GIB = 1024**3
@@ -38,7 +39,9 @@ def download_media(metadata: MediaMetadata, output_dir: Path, *, max_bytes: int,
         "continuedl": True,
         "overwrites": False,
         "ignoreerrors": False,
-        # No cookies, auth, proxy, certificate bypass, or DRM-related options are enabled.
+        "cookiefile": cookiefile_from_env(),
+        "cookiesfrombrowser": None,
+        # Cookie-file support is optional; proxy, certificate bypass, and DRM options remain disabled.
     }
     with yt_dlp.YoutubeDL(options) as ydl:
         result = ydl.extract_info(metadata.canonical_url, download=True)
