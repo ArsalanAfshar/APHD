@@ -53,7 +53,7 @@ async function handleAdmin(env: Env, user: TgUser, chatId: number, text: string)
   await env.DB.prepare('INSERT OR IGNORE INTO admins (telegram_user_id) VALUES (?)').bind(user.id).run();
   const { command, args } = parseCommand(text);
   if (command === '/admin' || command === '/start') {
-    await respondTelegram(env, chatId, 'پنل مدیریت\n/status وضعیت\n/pause توقف انتشار\n/resume ادامه انتشار\n/approve ID تأیید انتشار\n/reject ID رد رسانه\n/set کلید مقدار\n/authorize شناسه_سازنده مبنای_مجوز\n/retry_job ID تلاش دوبارهٔ job متوقف‌شده');
+    await respondTelegram(env, chatId, 'پنل مدیریت\n/status وضعیت\n/pause توقف انتشار\n/resume ادامه انتشار\n/approve ID تأیید انتشار\n/reject ID رد رسانه\n/set کلید مقدار\n/authorize CREATOR_ID مبنای_مجوز یا /authorize * برای مجوز فراگیر\n/retry_job ID تلاش دوبارهٔ job متوقف‌شده');
     return;
   }
   if (command === '/pause' || command === '/resume') {
@@ -106,13 +106,15 @@ async function handleAdmin(env: Env, user: TgUser, chatId: number, text: string)
     const creatorId = args.shift();
     const basis = args.join(' ').trim();
     if (!creatorId || !basis || creatorId.length > 128 || basis.length < 12) {
-      await respondTelegram(env, chatId, 'استفاده: /authorize شناسه_سازنده توضیح_مستند_مجوز (حداقل ۱۲ نویسه)');
+      await respondTelegram(env, chatId, 'استفاده: /authorize * توضیح مجوز فراگیر، یا /authorize CREATOR_ID توضیح مجوز همان منبع (حداقل ۱۲ نویسه)');
       return;
     }
     await env.DB.prepare("INSERT INTO sources (adapter_key, creator_id, display_name, authorization_basis, redistribution_confirmed, enabled) VALUES ('pornhub', ?, ?, ?, 1, 1) ON CONFLICT(adapter_key, creator_id) DO UPDATE SET authorization_basis=excluded.authorization_basis, redistribution_confirmed=1, enabled=1")
       .bind(creatorId, creatorId, basis).run();
     await audit(env, 'source_authorized', user.id, 'source', creatorId, { basis });
-    await respondTelegram(env, chatId, `מקור ${creatorId} אושר. יש לשמור אסמכתת זכויות מתאימה; אין לעקוף מגבלות גישה או הגנות.`);
+    await respondTelegram(env, chatId, creatorId === '*'
+      ? 'دامنهٔ کلی برای همهٔ Creator IDهای کشف‌شده ثبت شد. این اظهار مدیر است، نه راستی‌آزمایی حقوق؛ فقط با مجوز فراگیر واقعی استفاده کنید و محدودیت دسترسی را دور نزنید.'
+      : `منبع ${creatorId} ثبت شد. مستند مجوز را جداگانه نگه دارید؛ ثبت در ربات اثبات حقوق نیست.`);
     return;
   }
   if (command === '/approve' || command === '/reject') {
@@ -230,7 +232,7 @@ async function handleTelegramWebhook(request: Request, env: Env): Promise<Respon
 
 interface IngestRequest {
   creator_id: string; external_id: string; canonical_url: string; title: string; description?: string;
-  published_at?: string; duration_seconds?: number; quality?: string; thumbnail_url?: string; mime_type?: string;
+  published_at: string; view_count: number; duration_seconds?: number; quality?: string; thumbnail_url?: string; mime_type?: string;
   byte_size: number; sha256: string; score?: number; storage_transport: 'bot_api' | 'mtproto';
   telegram_storage_chat_id: number; telegram_storage_message_id: number; category?: string;
   metadata?: Record<string, unknown>;
@@ -238,6 +240,21 @@ interface IngestRequest {
 function validPornhubUrl(raw: string): boolean {
   try { const url = new URL(raw); return url.protocol === 'https:' && (url.hostname === 'pornhub.com' || url.hostname.endsWith('.pornhub.com')) && !url.username && !url.password; }
   catch { return false; }
+}
+function validPopularity(viewCount: unknown, publishedAt: unknown): boolean {
+  if (!Number.isSafeInteger(viewCount) || Number(viewCount) < 50000 || typeof publishedAt !== 'string') return false;
+  const match = /^(\d{4})-?(\d{2})-?(\d{2})/.exec(publishedAt);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const publishedMs = Date.UTC(year, month - 1, day);
+  const parsed = new Date(publishedMs);
+  if (parsed.getUTCFullYear() !== year || parsed.getUTCMonth() !== month - 1 || parsed.getUTCDate() !== day) return false;
+  const today = new Date();
+  const todayMs = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate());
+  const ageDays = (todayMs - publishedMs) / 86400000;
+  return ageDays >= 0 && ageDays <= 30;
 }
 function validThumbnailUrl(raw: string | undefined): boolean {
   if (!raw) return true;
@@ -251,11 +268,12 @@ function validThumbnailUrl(raw: string | undefined): boolean {
 async function handleSourceCheck(request: Request, env: Env): Promise<Response> {
   const key = request.headers.get('X-Processor-Key') ?? '';
   if (!env.PROCESSOR_API_KEY || !constantTimeEqual(key, env.PROCESSOR_API_KEY)) return json({ error: 'unauthorized' }, 401);
-  let input: { creator_id?: string; external_id?: string; canonical_url?: string; sha256?: string; estimated_size?: number };
+  let input: { creator_id?: string; external_id?: string; canonical_url?: string; sha256?: string; estimated_size?: number; view_count?: number; published_at?: string };
   try { input = await request.json() as typeof input; } catch { return json({ error: 'invalid_json' }, 400); }
   if (!input.creator_id || !input.external_id || !input.canonical_url || !validPornhubUrl(input.canonical_url)) return json({ error: 'invalid_metadata' }, 400);
-  const source = await env.DB.prepare("SELECT id FROM sources WHERE adapter_key='pornhub' AND creator_id=? AND enabled=1 AND redistribution_confirmed=1")
-    .bind(input.creator_id).first<{ id: number }>();
+  if (!validPopularity(input.view_count, input.published_at)) return json({ error: 'popularity_or_recency_filter_failed' }, 422);
+  const source = await env.DB.prepare("SELECT id FROM sources WHERE adapter_key='pornhub' AND creator_id IN (?, '*') AND enabled=1 AND redistribution_confirmed=1 ORDER BY CASE WHEN creator_id=? THEN 0 ELSE 1 END LIMIT 1")
+    .bind(input.creator_id, input.creator_id).first<{ id: number }>();
   if (!source) return json({ error: 'source_not_authorized' }, 403);
   if (input.estimated_size !== undefined && (!Number.isSafeInteger(input.estimated_size) || input.estimated_size <= 0)) return json({ error: 'invalid_size' }, 400);
   const cap = await setting(env, 'max_media_bytes', 1073741824);
@@ -278,8 +296,8 @@ async function handleProcessorJob(request: Request, env: Env, action: 'claim' | 
   try { input = await request.json() as typeof input; } catch { return json({ error: 'invalid_json' }, 400); }
   if (action === 'claim') {
     if (!input.creator_id || !input.external_id || !input.canonical_url || !validPornhubUrl(input.canonical_url)) return json({ error: 'invalid_metadata' }, 400);
-    const source = await env.DB.prepare("SELECT id FROM sources WHERE adapter_key='pornhub' AND creator_id=? AND enabled=1 AND redistribution_confirmed=1")
-      .bind(input.creator_id).first<{ id: number }>();
+    const source = await env.DB.prepare("SELECT id FROM sources WHERE adapter_key='pornhub' AND creator_id IN (?, '*') AND enabled=1 AND redistribution_confirmed=1 ORDER BY CASE WHEN creator_id=? THEN 0 ELSE 1 END LIMIT 1")
+      .bind(input.creator_id, input.creator_id).first<{ id: number }>();
     if (!source) return json({ error: 'source_not_authorized' }, 403);
     const item = await env.DB.prepare('SELECT id FROM media WHERE source_id=? AND external_id=?').bind(source.id, input.external_id).first<{ id: number }>();
     if (item) return json({ claimed: false, duplicate: true, media_id: item.id });
@@ -324,6 +342,7 @@ async function handleIngest(request: Request, env: Env): Promise<Response> {
   try { input = await request.json() as IngestRequest; } catch { return json({ error: 'invalid_json' }, 400); }
   if (!input.creator_id || input.creator_id.length > 128 || !input.external_id || input.external_id.length > 200 ||
       !input.title || input.title.length > 500 || !validPornhubUrl(input.canonical_url) || input.canonical_url.length > 2048 ||
+      !validPopularity(input.view_count, input.published_at) ||
       !Number.isSafeInteger(input.byte_size) || input.byte_size <= 0 || !/^[a-f0-9]{64}$/i.test(input.sha256) ||
       input.storage_transport !== 'mtproto' || !Number.isSafeInteger(input.telegram_storage_chat_id) ||
       !Number.isSafeInteger(input.telegram_storage_message_id) || input.telegram_storage_message_id <= 0 ||
@@ -332,8 +351,8 @@ async function handleIngest(request: Request, env: Env): Promise<Response> {
   if (input.telegram_storage_chat_id !== Number(env.STORAGE_CHANNEL_ID)) return json({ error: 'unexpected_storage_channel' }, 403);
   const allowedBytes = await setting(env, 'max_media_bytes', 1073741824);
   if (input.byte_size > allowedBytes) return json({ error: 'media_too_large', max_bytes: allowedBytes }, 413);
-  const source = await env.DB.prepare("SELECT id FROM sources WHERE adapter_key='pornhub' AND creator_id=? AND enabled=1 AND redistribution_confirmed=1")
-    .bind(input.creator_id).first<{ id: number }>();
+  const source = await env.DB.prepare("SELECT id FROM sources WHERE adapter_key='pornhub' AND creator_id IN (?, '*') AND enabled=1 AND redistribution_confirmed=1 ORDER BY CASE WHEN creator_id=? THEN 0 ELSE 1 END LIMIT 1")
+    .bind(input.creator_id, input.creator_id).first<{ id: number }>();
   if (!source) { await audit(env, 'ingest_source_denied', null, 'source', input.creator_id); return json({ error: 'source_not_authorized' }, 403); }
   const processingKey = `process:${await sha256Hex(`${input.creator_id}:${input.external_id}`)}`;
   const duplicate = await env.DB.prepare('SELECT id, status FROM media WHERE source_id=? AND external_id=?')

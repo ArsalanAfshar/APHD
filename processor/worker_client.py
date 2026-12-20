@@ -10,10 +10,10 @@ class WorkerClient:
         self.base_url = (base_url or os.environ["WORKER_BASE_URL"]).rstrip("/")
         self.api_key = api_key or os.environ["PROCESSOR_API_KEY"]
 
-    def check(self, *, creator_id: str, external_id: str, canonical_url: str, sha256: str | None = None, estimated_size: int | None = None) -> dict:
+    def check(self, *, creator_id: str, external_id: str, canonical_url: str, sha256: str | None = None, estimated_size: int | None = None, view_count: int | None = None, published_at: str | None = None) -> dict:
         response = requests.post(
             f"{self.base_url}/internal/media/check",
-            json={"creator_id": creator_id, "external_id": external_id, "canonical_url": canonical_url, "sha256": sha256, "estimated_size": estimated_size},
+            json={"creator_id": creator_id, "external_id": external_id, "canonical_url": canonical_url, "sha256": sha256, "estimated_size": estimated_size, "view_count": view_count, "published_at": published_at},
             headers={"X-Processor-Key": self.api_key},
             timeout=20,
         )

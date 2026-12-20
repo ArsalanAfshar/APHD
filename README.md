@@ -149,19 +149,20 @@ Secret webhook header توسط Worker بررسی می‌شود. توکن را د
 | `WORKER_BASE_URL` | `https://<worker>.<account>.workers.dev` |
 | `STORAGE_CHANNEL_ID` | شناسهٔ عددی کانال خصوصی |
 | `TELEGRAM_TEST_RECIPIENT_ID` | شناسهٔ عددی گیرندهٔ آزمایشی؛ گیرنده باید قبلاً ربات را `/start` کرده باشد |
-| `PORN_URLS` | هر خط یک URL صریح و مجاز Pornhub |
-| `PH_AUTHORIZED_CREATOR_IDS` | Creator IDهای استخراج‌شده و از قبل تأییدشده، جداشده با کاما |
+| `PORN_DISCOVERY_URLS` | اختیاری؛ فهرست صفحات عمومی Pornhub برای کشف (خالی = صفحات تازه‌ترین، پربازدید و برترین امتیاز) |
+| `MIN_VIEWS` / `MAX_VIDEO_AGE_DAYS` | حداقل ۵۰٬۰۰۰ بازدید / حداکثر ۳۰ روز؛ فقط می‌توان حد بازدید را سخت‌گیرانه‌تر کرد |
+| `MAX_DISCOVERY_SCAN` | سقف نامزدهای ورودی برای بررسی، ۱۰۰ پیش‌فرض و ۲۵۰ حداکثر |
+| `PH_AUTHORIZED_CREATOR_IDS` | Creator IDهای مجاز جداشده با کاما؛ `*` فقط برای دامنهٔ مجوز واقعاً فراگیر |
 | `MAX_MEDIA_BYTES` | `1073741824` برای سقف اولیهٔ ۱ GiB |
-| `YT_DLP_FORMAT` | `best[ext=mp4]/best` |
 | `MEDIA_CATEGORY` | مثلاً `general` |
 
-مدیر سیستم باید برای هر Creator ID مجاز، از گفت‌وگوی خصوصی Bot دستور زیر را بفرستد و توضیح/شناسهٔ مدرک مجوز را ثبت کند:
+مدیر سیستم باید برای هر Creator ID مجاز، از گفت‌وگوی خصوصی Bot دستور زیر را بفرستد و توضیح/شناسهٔ مدرک مجوز را ثبت کند. برای مجوز واقعاً فراگیر می‌توان `*` را به‌کار برد؛ این فقط اظهار مدیر است، نه راستی‌آزمایی مستقل:
 
 ```text
 /authorize CREATOR_ID شرح_مدرک_مجوز_بازنشر
 ```
 
-`PH_AUTHORIZED_CREATOR_IDS` و رکورد `/authorize` هر دو باید منطبق باشند؛ هیچ‌کدام جای بررسی واقعی حقوق را نمی‌گیرد. برای اجرای دستی: Actions → Authorized Pornhub media processing → Run workflow.
+`PH_AUTHORIZED_CREATOR_IDS` و رکورد `/authorize` هر دو باید منطبق باشند (یا هر دو در دامنهٔ wildcard مجاز باشند). کشف، فقط صفحات عمومی بدون کوکی/ورود را می‌خواند؛ نامزدها باید دست‌کم ۵۰٬۰۰۰ بازدید، حداکثر ۳۰ روز سن و فرمت عمومی 360p تا 720p داشته باشند. هیچ‌کدام از کنترل‌ها جای بررسی واقعی حقوق را نمی‌گیرد. برای اجرای دستی: Actions → Authorized Pornhub media processing → Run workflow.
 
 ## ۶) تست سریع فایل بالای ۵۰MB
 
@@ -237,12 +238,14 @@ npx wrangler dev
 | `TELEGRAM_TEST_RECIPIENT_ID` | GitHub Environment Variable | شناسهٔ عددی گیرندهٔ تست سریع >۵۰MB |
 | `TELEGRAM_BOT_USERNAME` | Worker Variable | نام bot بدون `@` |
 | `WORKER_BASE_URL` | GitHub Environment Variable | URL Worker |
-| `PORN_URLS` | GitHub Environment Variable | فهرست URLهای صریح؛ یک URL در هر خط |
-| `PH_AUTHORIZED_CREATOR_IDS` | GitHub Environment Variable | allowlist Creator IDهای Pornhub |
+| `PORN_DISCOVERY_URLS` | GitHub Environment Variable (اختیاری) | صفحات HTTPS عمومی Pornhub، یک URL در هر خط؛ پیش‌فرض شامل تازه‌ترین/پربازدید/برترین امتیاز |
+| `PH_AUTHORIZED_CREATOR_IDS` | GitHub Environment Variable | allowlist Creator IDها؛ `*` فقط با مجوز کلی واقعی |
+| `MIN_VIEWS` | GitHub Environment Variable | حداقل بازدید (۵۰٬۰۰۰ پیش‌فرض و کف اجباری) |
+| `MAX_VIDEO_AGE_DAYS` | GitHub Environment Variable | تازگی حداکثر ۳۰ روز؛ قابل شل‌کردن نیست |
+| `MAX_DISCOVERY_SCAN` | GitHub Environment Variable | تعداد حداکثری نامزدهای ورودی برای بررسی؛ پیش‌فرض ۱۰۰، حداکثر ۲۵۰ |
 | `MAX_MEDIA_BYTES` | GitHub Environment Variable | حداکثر حجم پردازش؛ پیش‌فرض 1 GiB |
-| `YT_DLP_FORMAT` | GitHub Environment Variable | انتخاب فرمت/کیفیت yt-dlp |
 | `MEDIA_CATEGORY` | GitHub Environment Variable | دستهٔ ثبت‌شده برای ورودی‌ها |
-| `MAX_ITEMS_PER_RUN` | GitHub Environment Variable | سقف URLهای هر اجرای workflow؛ پیش‌فرض ۱۰، حداکثر ۱۰۰ |
+| `MAX_ITEMS_PER_RUN` | GitHub Environment Variable | سقف پردازش در هر اجرا؛ پیش‌فرض ۱۰، حداکثر ۱۵ |
 
 ## وضعیت اعتبارسنجی
 
