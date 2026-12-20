@@ -17,4 +17,5 @@ backend/worker/.wrangler/
 # Ephemeral media and local POC files
 *.part
 *.receiver-check
+*cookie*.txt
 /tmp/aphd-media-*

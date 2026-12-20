@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from processor.source.discovery import DiscoveryConfig, discover_video_urls, find_popular_recent
+from processor.source.discovery import DiscoveryConfig, _listing_entries, discover_video_urls, find_popular_recent
 from processor.source.pornhub import MediaMetadata, SourceRejected
 
 
@@ -40,6 +40,25 @@ def test_discovery_scans_multiple_public_lists_and_deduplicates():
         "https://www.pornhub.com/view_video.php?viewkey=b",
         "https://www.pornhub.com/view_video.php?viewkey=c",
     ]
+
+
+def test_listing_uses_optional_cookie_file(monkeypatch, tmp_path):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text("cookie jar", encoding="utf-8")
+    monkeypatch.setenv("PORN_COOKIES_FILE", str(cookie_file))
+    seen = {}
+
+    class CaptureYDL(FakeYDL):
+        def __init__(self, options, listings):
+            seen.update(options)
+            super().__init__(options, listings)
+
+    _listing_entries(
+        "https://www.pornhub.com/video?o=mr", 1,
+        lambda options: CaptureYDL(options, {"https://www.pornhub.com/video?o=mr": [{"id": "v1"}]}),
+    )
+    assert seen["cookiefile"] == str(cookie_file)
+    assert seen["cookiesfrombrowser"] is None
 
 
 def test_discovery_rejects_non_pornhub_listing():
@@ -78,6 +97,12 @@ def test_popular_recent_filters_then_ranks_candidates():
         ydl_factory=factory_for({listing: candidates}),
     )
     assert [item.external_id for item in result] == ["high", "low"]
+
+
+def test_discovery_batch_allows_50_and_rejects_more():
+    DiscoveryConfig(max_results=50, max_scan=50).validate()
+    with pytest.raises(ValueError):
+        DiscoveryConfig(max_results=51, max_scan=100).validate()
 
 
 def test_minimum_views_and_recency_bounds_cannot_be_weakened():

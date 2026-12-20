@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from processor.source.pornhub import SourceRejected, metadata_for_test, validate_pornhub_url
+from processor.source.pornhub import PornhubAdapter, SourceRejected, metadata_for_test, validate_pornhub_url
 
 
 def test_accepts_pornhub_https_url():
@@ -19,6 +19,15 @@ def test_accepts_pornhub_https_url():
 def test_rejects_noncanonical_or_unsafe_urls(url: str):
     with pytest.raises(SourceRejected):
         validate_pornhub_url(url)
+
+
+def test_adapter_uses_optional_cookie_file_without_browser_autodetection(monkeypatch, tmp_path):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text("# Netscape HTTP Cookie File\\n", encoding="utf-8")
+    monkeypatch.setenv("PORN_COOKIES_FILE", str(cookie_file))
+    adapter = PornhubAdapter()
+    assert adapter.options["cookiefile"] == str(cookie_file)
+    assert adapter.options["cookiesfrombrowser"] is None
 
 
 def test_requires_stable_creator_id_and_pornhub_extractor():

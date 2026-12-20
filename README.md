@@ -1,6 +1,6 @@
 # APHD — سامانهٔ انتشار رسانهٔ مجاز Pornhub در تلگرام
 
-این README فارسی، راهنمای اصلی راه‌اندازی و تست است. سیستم برای یک منبع مشخص (Pornhub) طراحی شده و به VPS دائمی احتیاج ندارد: Cloudflare برای وب‌هوک/پایگاه‌داده/صف‌ها و GitHub Actions روی runnerهای موقت برای پردازش استفاده می‌شود.
+این README فارسی، راهنمای اصلی راه‌اندازی و تست است. سیستم برای یک منبع (Pornhub) طراحی شده است: GitHub Actions در زمان‌بندی روزانه نامزدها را با yt-dlp کشف و manifest کوچک را به Worker می‌فرستد؛ jobهای Actions از صف D1 دانلود و با MTProto آپلود می‌کنند. در صورت تنظیم secret کوکی، فایل موقت فقط هنگام اجرای job ساخته و پاک می‌شود. اجرای روزمره به روشن‌بودن رایانهٔ Windows نیاز ندارد؛ Cloudflare برای webhook، D1 و صف‌هاست.
 
 ## پایداری و بازیابی
 
@@ -17,8 +17,9 @@
 
 ## ۰) نکات پیش از راه‌اندازی
 
-- مخزن برای **یک منبع: Pornhub** تنظیم شده است. ورودی‌ها URLهای مشخص‌شده در GitHub Variable هستند؛ خزندهٔ عمومیِ جست‌وجوی Pornhub وجود ندارد.
-- فقط URLهایی را ثبت کنید که مجوز مستند بازنشرشان را دارید و سن قانونی/رضایت افراد حاضر در محتوا را تأیید کرده‌اید. این ابزار از کوکی، ورود به Pornhub، دورزدن کنترل دسترسی، DRM یا محافظت محتوا استفاده نمی‌کند. اگر استخراج عمومی با `yt-dlp` کار نکرد، مورد متوقف می‌شود؛ محدودیت را دور نزنید.
+- workflow روزانهٔ GitHub Actions تا ۵۰ نامزد فیلترشده را کشف و به صف D1 می‌فرستد؛ workflow ساعتی از صف پردازش می‌کند. پس از تنظیم اولیه، اجرای روزمره به رایانهٔ Windows کاربر نیاز ندارد.
+- در صورت انتخاب، می‌توان محتوای cookie jar متعلق به خود کاربر را یک‌بار به‌صورت GitHub Environment Secret با نام `PORNHUB_COOKIES` ثبت کرد. workflow آن را فقط در فایل موقت runner می‌نویسد و پس از اجرا پاک می‌کند؛ cookie را در چت، فایل مخزن یا log قرار ندهید. cookie فقط دسترسی حساب را می‌دهد و مجوز بازنشر ایجاد نمی‌کند.
+- فقط Creatorهایی را وارد allowlist کنید که مجوز بازنشر مستندشان را دارید و سن قانونی/رضایت را تأیید کرده‌اید. Cookie، 410 را تضمیناً رفع نمی‌کند؛ اگر سایت همچنان درخواست را رد کرد، توقف کنید و محدودیت را دور نزنید.
 - در حالت پیش‌فرض هر رسانه نیازمند تأیید دستی ادمین است (`/approve ID`). فایل‌های بالای ۵۰ مگابایت تا سقف کلی فایل وارد مسیر عادی می‌شوند؛ تست سریع جداگانه برای سنجش مسیر Telegram وجود دارد.
 - مسیر پردازش، فایل را فقط با MTProto حساب شخصیِ دارای مجوز به کانال خصوصی آرشیو آپلود می‌کند؛ انتخاب `auto` یا Bot API در Processor رد می‌شود و Secret توکن ربات اصلاً به workflow پردازش داده نمی‌شود. ارسال خصوصی به کاربر با Bot API `copyMessage` انجام می‌شود. فایل >۵۰MB قفل جداگانه ندارد؛ بااین‌حال رفتار واقعی Telegram برای انتقال بزرگ باید با تست زنده سنجیده شود و تضمین نشده است.
 - سقف runner استاندارد فعلاً ۱ GiB و شرط فضای آزاد `3 × اندازه فایل + 3 GiB` است. عدد آزاد واقعی را خود workflow با `df` می‌سنجد.
@@ -127,7 +128,7 @@ Secret webhook header توسط Worker بررسی می‌شود. توکن را د
 
 ## ۵) GitHub Actions و Secrets
 
-در GitHub، یک Environment به نام `telegram-processing` بسازید. دسترسی به آن را به افراد قابل اعتماد محدود کنید و Secretها را در سطح همین Environment ثبت کنید. مخزن خصوصی توصیه می‌شود؛ workflow پردازش هفتگی/دستی است و workflow بازیابی هر ساعت اجرا می‌شود؛ هیچ‌کدام روی `pull_request` اجرا نمی‌شوند. زمان هر job روی ۳۵۰ دقیقه تنظیم شده تا قبل از سقف تقریبی ۶ساعته تمام شود.
+در GitHub، یک Environment به نام `telegram-processing` بسازید. دسترسی به آن را به افراد قابل اعتماد محدود کنید و Secretها را در سطح همین Environment ثبت کنید. مخزن خصوصی توصیه می‌شود؛ پردازش صف با `workflow_dispatch` دستی یا workflow بازیابی ساعتی انجام می‌شود؛ هیچ‌کدام روی `pull_request` اجرا نمی‌شوند. زمان هر job روی ۳۵۰ دقیقه تنظیم شده تا قبل از سقف تقریبی ۶ساعته تمام شود.
 
 **بازیابی پس از توقف Actions:** وضعیت کارها در D1 می‌ماند، نه روی runner. هر رسانهٔ تکمیل‌شده با شناسهٔ منبع و SHA-256 دوباره آپلود/منتشر نمی‌شود. اگر runner وسط یک فایل متوقف شود، فایل موقت همان runner از بین می‌رود و در اجرای بعدی از منبع دوباره دانلود می‌شود؛ اما لازم نیست Secrets یا تنظیمات را دوباره وارد کنید. lease کار بعد از ۶ ساعت منقضی می‌شود و اجرای ساعتی بعدی آن را دوباره claim می‌کند. workflow زمان‌بندی‌شدهٔ GitHub فقط بعد از قرارگرفتن workflowها روی شاخهٔ پیش‌فرض مخزن اجرا می‌شود؛ روی شاخهٔ فعلی می‌توانید از `workflow_dispatch` برای تست دستی استفاده کنید.
 
@@ -141,6 +142,7 @@ Secret webhook header توسط Worker بررسی می‌شود. توکن را د
 | `TELEGRAM_API_HASH` | API hash MTProto |
 | `TELEGRAM_MT_SESSION` | نشست حساب آپلودکننده |
 | `TELEGRAM_TEST_RECEIVER_SESSION` | فقط برای اجرای POC؛ نشست جداگانهٔ گیرنده |
+| `PORNHUB_COOKIES` | اختیاری؛ cookie jar با قالب Netscape برای حساب خودتان؛ به‌صورت Environment Secret، منقضی‌شدنش ممکن است نیازمند تعویض باشد |
 
 **Environment variables:**
 
@@ -149,9 +151,10 @@ Secret webhook header توسط Worker بررسی می‌شود. توکن را د
 | `WORKER_BASE_URL` | `https://<worker>.<account>.workers.dev` |
 | `STORAGE_CHANNEL_ID` | شناسهٔ عددی کانال خصوصی |
 | `TELEGRAM_TEST_RECIPIENT_ID` | شناسهٔ عددی گیرندهٔ آزمایشی؛ گیرنده باید قبلاً ربات را `/start` کرده باشد |
-| `PORN_DISCOVERY_URLS` | اختیاری؛ فهرست صفحات عمومی Pornhub برای کشف (خالی = صفحات تازه‌ترین، پربازدید و برترین امتیاز) |
-| `MIN_VIEWS` / `MAX_VIDEO_AGE_DAYS` | حداقل ۵۰٬۰۰۰ بازدید / حداکثر ۳۰ روز؛ فقط می‌توان حد بازدید را سخت‌گیرانه‌تر کرد |
-| `MAX_DISCOVERY_SCAN` | سقف نامزدهای ورودی برای بررسی، ۱۰۰ پیش‌فرض و ۲۵۰ حداکثر |
+| `DISCOVERY_BATCH_SIZE` | تعداد نامزدهای ارسالی در هر اجرای کشف؛ پیش‌فرض/حداکثر ۵۰ |
+| `PORN_DISCOVERY_URLS` | اختیاری؛ صفحات HTTPS عمومی برای کشف؛ خالی = صفحات پیش‌فرض |
+| `MIN_VIEWS` / `MAX_VIDEO_AGE_DAYS` | حداقل ۵۰٬۰۰۰ بازدید و حداکثر ۳۰ روز؛ قابل شل‌کردن نیست |
+| `MAX_DISCOVERY_SCAN` | سقف نامزدهای بررسی؛ پیش‌فرض/حداکثر ۲۵۰ |
 | `PH_AUTHORIZED_CREATOR_IDS` | Creator IDهای مجاز جداشده با کاما؛ `*` فقط برای دامنهٔ مجوز واقعاً فراگیر |
 | `MAX_MEDIA_BYTES` | `1073741824` برای سقف اولیهٔ ۱ GiB |
 | `MEDIA_CATEGORY` | مثلاً `general` |
@@ -162,7 +165,7 @@ Secret webhook header توسط Worker بررسی می‌شود. توکن را د
 /authorize CREATOR_ID شرح_مدرک_مجوز_بازنشر
 ```
 
-`PH_AUTHORIZED_CREATOR_IDS` و رکورد `/authorize` هر دو باید منطبق باشند (یا هر دو در دامنهٔ wildcard مجاز باشند). کشف، فقط صفحات عمومی بدون کوکی/ورود را می‌خواند؛ نامزدها باید دست‌کم ۵۰٬۰۰۰ بازدید، حداکثر ۳۰ روز سن و فرمت عمومی 360p تا 720p داشته باشند. هیچ‌کدام از کنترل‌ها جای بررسی واقعی حقوق را نمی‌گیرد. برای اجرای دستی: Actions → Authorized Pornhub media processing → Run workflow.
+`PH_AUTHORIZED_CREATOR_IDS` و رکورد `/authorize` باید منطبق باشند؛ `*` فقط برای مجوز واقعاً فراگیر است و این اظهار مدیر راستی‌آزمایی حقوق نیست. نامزدها دست‌کم ۵۰٬۰۰۰ بازدید، حداکثر ۳۰ روز سن و فرمت عمومی 360p تا 720p دارند. workflow روزانهٔ `Discover authorized Pornhub candidates` حداکثر ۵۰ نامزد را کشف و به Worker می‌فرستد؛ workflow بازیابی هر ساعت حداکثر ۱۰ مورد را از صف پردازش می‌کند. هر ۵۰ مورد ممکن است طی چند اجرای ساعتی پردازش شوند. زمان‌بندی GitHub فقط پس از قرارگرفتن workflowها روی شاخهٔ پیش‌فرض فعال می‌شود.
 
 ## ۶) تست سریع فایل بالای ۵۰MB
 
@@ -238,15 +241,20 @@ npx wrangler dev
 | `TELEGRAM_TEST_RECIPIENT_ID` | GitHub Environment Variable | شناسهٔ عددی گیرندهٔ تست سریع >۵۰MB |
 | `TELEGRAM_BOT_USERNAME` | Worker Variable | نام bot بدون `@` |
 | `WORKER_BASE_URL` | GitHub Environment Variable | URL Worker |
-| `PORN_DISCOVERY_URLS` | GitHub Environment Variable (اختیاری) | صفحات HTTPS عمومی Pornhub، یک URL در هر خط؛ پیش‌فرض شامل تازه‌ترین/پربازدید/برترین امتیاز |
 | `PH_AUTHORIZED_CREATOR_IDS` | GitHub Environment Variable | allowlist Creator IDها؛ `*` فقط با مجوز کلی واقعی |
-| `MIN_VIEWS` | GitHub Environment Variable | حداقل بازدید (۵۰٬۰۰۰ پیش‌فرض و کف اجباری) |
-| `MAX_VIDEO_AGE_DAYS` | GitHub Environment Variable | تازگی حداکثر ۳۰ روز؛ قابل شل‌کردن نیست |
-| `MAX_DISCOVERY_SCAN` | GitHub Environment Variable | تعداد حداکثری نامزدهای ورودی برای بررسی؛ پیش‌فرض ۱۰۰، حداکثر ۲۵۰ |
 | `MAX_MEDIA_BYTES` | GitHub Environment Variable | حداکثر حجم پردازش؛ پیش‌فرض 1 GiB |
 | `MEDIA_CATEGORY` | GitHub Environment Variable | دستهٔ ثبت‌شده برای ورودی‌ها |
-| `MAX_ITEMS_PER_RUN` | GitHub Environment Variable | سقف پردازش در هر اجرا؛ پیش‌فرض ۱۰، حداکثر ۱۵ |
+| `MAX_ITEMS_PER_RUN` | GitHub Environment Variable | سقف پردازش هر اجرای Actions؛ پیش‌فرض ۱۰، حداکثر ۵۰ |
+
+
+## کشف خودکار GitHub بدون اجرای روزانه روی کامپیوتر
+
+1. در GitHub، به **Settings → Environments → `telegram-processing` → Add secret** برو و secret با نام دقیق `PORNHUB_COOKIES` بساز. مقدار باید cookie jar حساب خودت با قالب Netscape باشد؛ مقدار cookie را در چت یا مخزن قرار نده.
+2. این secret اختیاری است: اگر ثبت شود، GitHub Actions آن را برای کشف و دانلود به yt-dlp می‌دهد؛ فایل فقط در پوشهٔ موقت runner ساخته و پس از job پاک می‌شود. اگر session منقضی شود باید secret را به‌روزرسانی کنی. بدون cookie هم workflow اجرا می‌شود، ولی ممکن است سایت 410 بدهد.
+3. بعد از قرارگرفتن workflowها روی شاخهٔ پیش‌فرض مخزن، **Discover authorized Pornhub candidates** روزانه حداکثر ۵۰ نامزد را به صف D1 می‌فرستد و workflow بازیابی هر ساعت حداکثر ۱۰ مورد را پردازش می‌کند. نیازی نیست رایانهٔ شخصی روشن باشد.
+4. برای تست اولیه، در **Actions → Discover authorized Pornhub candidates → Run workflow** یک اجرا انجام بده. موفقیت discovery تضمین‌شده نیست؛ cookie هم ممکن است خطای 410 را رفع نکند.
+5. اسکریپت‌های `scripts\discover-only.cmd` و `scripts\discover-submit.cmd` فقط برای اجرای اختیاری محلی‌اند؛ برای زمان‌بندی GitHub لازم نیستند.
 
 ## وضعیت اعتبارسنجی
 
-آزمون‌های محلی بررسی می‌کنند: URL و Creator allowlist، اندازه و SHA-256، بودجهٔ فضای دیسک، ranking پایه، محدودیت Bot API، migration و constraints دیتابیس، رمزنگاری توکن و parsing پاسخ 429. workflow تست سریع و تست کامل محلی، هر دو نیازمند اجرای زنده توسط شما هستند و نتیجهٔ این تست‌ها هنوز در پروژه ثبت نشده است. مجازبودن اندازهٔ >۵۰MB به معنی تضمین پذیرش Telegram نیست.
+اعتبارسنجی این نسخه: ۳۷ تست Python و ۱۴ تست Worker محلی موفق شدند؛ TypeScript typecheck و اجرای ترتیبی migrationهای `0001` و `0002` روی SQLite محلی هم موفق بود. این‌ها تست زندهٔ Pornhub، deploy واقعی D1/Worker، یا انتقال/انتشار Telegram را تأیید نمی‌کنند. تست سریع و تست کامل محلی Telegram همچنان نیازمند اجرای زنده‌اند؛ مجازبودن اندازهٔ >۵۰MB به معنی تضمین پذیرش Telegram نیست.
