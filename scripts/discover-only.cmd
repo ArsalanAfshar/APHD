@@ -5,5 +5,5 @@ if not exist ".venv\Scripts\python.exe" (
   echo Create the Python environment first: python -m venv .venv
   exit /b 2
 )
-".venv\Scripts\python.exe" -m processor.cli discover
+".venv\Scripts\python.exe" -m processor.cli discover-browser
 endlocal

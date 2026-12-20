@@ -18,4 +18,5 @@ backend/worker/.wrangler/
 *.part
 *.receiver-check
 *cookie*.txt
+.aphd-browser-profile/
 /tmp/aphd-media-*

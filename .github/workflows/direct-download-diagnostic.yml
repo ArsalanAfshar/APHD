@@ -75,7 +75,6 @@ jobs:
               "socket_timeout": 30,
               "retries": 1,
               "fragment_retries": 1,
-              "max_downloads": 1,
           }
           with yt_dlp.YoutubeDL(options) as ydl:
               info = ydl.extract_info(url, download=True)

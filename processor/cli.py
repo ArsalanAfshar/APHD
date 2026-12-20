@@ -14,7 +14,12 @@ load_dotenv()
 from processor.downloader import download_media
 from processor.ranking import rank_media
 from processor.source.pornhub import PornhubAdapter, SourceRejected
-from processor.source.discovery import DEFAULT_DISCOVERY_URLS, DiscoveryConfig, find_popular_recent
+from processor.source.discovery import (
+    DEFAULT_DISCOVERY_URLS,
+    DiscoveryConfig,
+    find_popular_recent,
+    find_popular_recent_from_urls,
+)
 from processor.transports.base import StoredMessage
 from processor.transports.mtproto import MtprotoTransport
 from processor.verification import verify_file
@@ -217,6 +222,84 @@ def _run_local_discovery(*, submit: bool) -> int:
     return 0
 
 
+def _run_browser_discovery(*, submit: bool) -> int:
+    from processor.source.browser_discovery import discover_with_chromium
+
+    allowlist = _creator_allowlist()
+    if not allowlist:
+        print("PH_AUTHORIZED_CREATOR_IDS must contain authorized Creator IDs", file=sys.stderr)
+        return 2
+    batch_size = int(os.environ.get("DISCOVERY_BATCH_SIZE", "50"))
+    _, max_scan = _valid_limits()
+    if not 1 <= batch_size <= 50 or batch_size > max_scan:
+        print("DISCOVERY_BATCH_SIZE must be between 1 and min(50, MAX_DISCOVERY_SCAN)", file=sys.stderr)
+        return 2
+
+    config = _discovery_config(batch_size=batch_size, max_scan=max_scan)
+    cookie_file = None
+    old_cookie_file = os.environ.get("PORN_COOKIES_FILE")
+    try:
+        urls, cookie_file = discover_with_chromium(
+            config,
+            age_wait_seconds=int(os.environ.get("CHROME_AGE_WAIT_SECONDS", "180")),
+        )
+        os.environ["PORN_COOKIES_FILE"] = str(cookie_file)
+        candidates = find_popular_recent_from_urls(PornhubAdapter(), urls, config)
+    except Exception as error:
+        print(f"browser_discovery_failed={type(error).__name__}: {error}", file=sys.stderr)
+        return 1
+    finally:
+        if old_cookie_file is None:
+            os.environ.pop("PORN_COOKIES_FILE", None)
+        else:
+            os.environ["PORN_COOKIES_FILE"] = old_cookie_file
+        if cookie_file:
+            cookie_file.unlink(missing_ok=True)
+
+    authorized = [item for item in candidates if _creator_allowed(item.creator_id, allowlist)]
+    skipped = len(candidates) - len(authorized)
+    for metadata in authorized:
+        print(json.dumps({
+            "id": metadata.external_id,
+            "creator_id": metadata.creator_id,
+            "url": metadata.canonical_url,
+            "views": metadata.raw.get("view_count"),
+            "published_at": metadata.published_at,
+        }, ensure_ascii=False))
+
+    if not submit:
+        print(json.dumps({
+            "ok": True,
+            "browser_urls": len(urls),
+            "eligible": len(candidates),
+            "authorized": len(authorized),
+            "skipped_not_allowlisted": skipped,
+        }))
+        return 0
+    if not authorized:
+        print(json.dumps({
+            "ok": True,
+            "browser_urls": len(urls),
+            "eligible": len(candidates),
+            "submitted": 0,
+            "skipped_not_allowlisted": skipped,
+        }))
+        return 0
+    try:
+        result = WorkerClient().submit_discovery([_metadata_payload(item) for item in authorized])
+    except Exception as error:
+        print(f"discovery_submit_failed={type(error).__name__}: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps({
+        "ok": True,
+        "browser_urls": len(urls),
+        "eligible": len(candidates),
+        "skipped_not_allowlisted": skipped,
+        **result,
+    }))
+    return 0
+
+
 def _run_queued_processing() -> int:
     allowlist = _creator_allowlist()
     if not allowlist:
@@ -269,13 +352,19 @@ def _run_queued_processing() -> int:
 
 
 def main() -> int:
-    commands = {"discover", "submit-discovery", "run"}
+    commands = {"discover", "submit-discovery", "discover-browser", "submit-browser-discovery", "run"}
     if len(sys.argv) < 2 or sys.argv[1] not in commands:
-        print("usage: python -m processor.cli {discover|submit-discovery|run}", file=sys.stderr)
+        print(
+            "usage: python -m processor.cli "
+            "{discover|submit-discovery|discover-browser|submit-browser-discovery|run}",
+            file=sys.stderr,
+        )
         return 2
     mode = sys.argv[1]
     if mode == "run":
         return _run_queued_processing()
+    if mode in {"discover-browser", "submit-browser-discovery"}:
+        return _run_browser_discovery(submit=mode == "submit-browser-discovery")
     return _run_local_discovery(submit=mode == "submit-discovery")
 
 
