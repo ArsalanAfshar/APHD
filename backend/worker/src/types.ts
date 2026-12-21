@@ -16,7 +16,8 @@ export interface Env {
 export type QueueMessage =
   | { type: 'publish'; media_id: number }
   | { type: 'deliver'; delivery_id: number }
-  | { type: 'delete'; task_id: number };
+  | { type: 'delete'; task_id: number }
+  | { type: 'broadcast'; recipient_id: number };
 
 export interface TelegramResponse<T = Record<string, unknown>> {
   ok: boolean;

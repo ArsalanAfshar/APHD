@@ -84,6 +84,7 @@ def process_one(url: str, *, adapter: PornhubAdapter, max_bytes: int, allowlist:
         with tempfile.TemporaryDirectory(prefix="aphd-media-") as temp:
             directory = Path(temp)
             file_path = download_media(metadata, directory, max_bytes=max_bytes, quality_format=format_selector)
+            print(f"stage=download_verified file_bytes={file_path.stat().st_size}", flush=True)
             actual_size, digest = verify_file(file_path, max_bytes=max_bytes, expected_bytes=metadata.estimated_size)
             digest_check = client.check(creator_id=metadata.creator_id, external_id=metadata.external_id,
                                         canonical_url=metadata.canonical_url, sha256=digest, estimated_size=actual_size,
@@ -97,7 +98,9 @@ def process_one(url: str, *, adapter: PornhubAdapter, max_bytes: int, allowlist:
                 print(json.dumps({"ok": True, "duplicate": True, "media_id": digest_check.get("media_id"), "status": digest_check.get("status"), "sha256": digest}))
                 return digest_check
             uploader = _transport()
+            print(f"stage=archive_upload_start transport=mtproto file_bytes={actual_size}", flush=True)
             stored = uploader.upload(file_path, chat_id=storage_channel, caption=metadata.title)
+            print(f"stage=archive_upload_complete message_id={stored.message_id} file_bytes={stored.reported_size}", flush=True)
             if stored.chat_id != storage_channel or stored.reported_size not in (None, actual_size):
                 raise RuntimeError("Uploaded Telegram message does not match requested storage channel/size")
             payload = {
@@ -212,8 +215,8 @@ def _queued_candidate_skip_reason(metadata) -> str | None:
 def _valid_limits() -> tuple[int, int]:
     max_items = int(os.environ.get("MAX_ITEMS_PER_RUN", "10"))
     max_scan = int(os.environ.get("MAX_DISCOVERY_SCAN", "250"))
-    if not 1 <= max_items <= 50:
-        raise ValueError("MAX_ITEMS_PER_RUN must be between 1 and 50")
+    if not 1 <= max_items <= 20:
+        raise ValueError("MAX_ITEMS_PER_RUN must be between 1 and 20")
     if not max_items <= max_scan <= 250:
         raise ValueError("MAX_DISCOVERY_SCAN must be between MAX_ITEMS_PER_RUN and 250")
     return max_items, max_scan
@@ -224,10 +227,10 @@ def _run_local_discovery(*, submit: bool) -> int:
     if not allowlist:
         print("PH_AUTHORIZED_CREATOR_IDS must contain authorized Creator IDs", file=sys.stderr)
         return 2
-    batch_size = int(os.environ.get("DISCOVERY_BATCH_SIZE", "50"))
+    batch_size = int(os.environ.get("DISCOVERY_BATCH_SIZE", "100"))
     _, max_scan = _valid_limits()
-    if not 1 <= batch_size <= 50 or batch_size > max_scan:
-        print("DISCOVERY_BATCH_SIZE must be between 1 and min(50, MAX_DISCOVERY_SCAN)", file=sys.stderr)
+    if not 1 <= batch_size <= 200 or batch_size > max_scan:
+        print("DISCOVERY_BATCH_SIZE must be between 1 and min(200, MAX_DISCOVERY_SCAN)", file=sys.stderr)
         return 2
     config = _discovery_config(batch_size=batch_size, max_scan=max_scan)
     try:
@@ -289,13 +292,13 @@ def _run_queued_processing() -> int:
             try:
                 metadata = adapter.inspect(str(url_candidate["canonical_url"]))
                 if not _creator_allowed(metadata.creator_id, allowlist):
-                    client.complete_discovery_url(candidate_id)
+                    client.complete_discovery_url(candidate_id, outcome="rejected", reason="creator_not_allowlisted")
                     skipped += 1
                     print(f"candidate_skipped={candidate_id}:creator_not_allowlisted", file=sys.stderr)
                     continue
                 skip_reason = _queued_candidate_skip_reason(metadata)
                 if skip_reason:
-                    client.complete_discovery_url(candidate_id)
+                    client.complete_discovery_url(candidate_id, outcome="rejected", reason=skip_reason)
                     skipped += 1
                     print(f"candidate_skipped={candidate_id}:{skip_reason}", file=sys.stderr)
                     continue
@@ -303,9 +306,12 @@ def _run_queued_processing() -> int:
                     metadata.canonical_url, adapter=adapter, max_bytes=max_bytes,
                     allowlist=allowlist, format_selector=_format_selector(), metadata=metadata,
                 )
-                if result.get("skipped") or result.get("duplicate"):
+                if result.get("skipped") or result.get("duplicate") or result.get("blocked"):
                     skipped += 1
-                client.complete_discovery_url(candidate_id)
+                result_outcome = "duplicate" if result.get("duplicate") else (
+                    "rejected" if result.get("skipped") or result.get("blocked") else "qualified"
+                )
+                client.complete_discovery_url(candidate_id, outcome=result_outcome, reason=result.get("error"))
             except Exception as error:
                 failures += 1
                 print(f"candidate_failed={candidate_id}:{type(error).__name__}: {error}", file=sys.stderr)

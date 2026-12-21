@@ -38,8 +38,8 @@ class WorkerClient:
         return response.json()
 
     def submit_discovery_urls(self, urls: list[str]) -> dict:
-        if not urls or len(urls) > 50:
-            raise ValueError("Discovery URL submissions must contain 1 to 50 URLs")
+        if not urls or len(urls) > 200:
+            raise ValueError("Discovery URL submissions must contain 1 to 200 URLs")
         response = requests.post(
             f"{self.base_url}/internal/discovery/urls/submit",
             json={"urls": urls},
@@ -62,10 +62,10 @@ class WorkerClient:
         result = response.json()
         return result.get("candidate")
 
-    def complete_discovery_url(self, candidate_id: int) -> None:
+    def complete_discovery_url(self, candidate_id: int, *, outcome: str = "qualified", reason: str | None = None) -> None:
         response = requests.post(
             f"{self.base_url}/internal/discovery/urls/complete",
-            json={"candidate_id": candidate_id},
+            json={"candidate_id": candidate_id, "outcome": outcome, "reason": reason},
             headers={"X-Processor-Key": self.api_key},
             timeout=20,
         )
