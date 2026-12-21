@@ -11,13 +11,20 @@ from processor.source.discovery import DiscoveryConfig, _video_url
 from processor.source.pornhub import SourceRejected
 
 AGE_MARKER = re.compile(
-    r"(?:18\s*\+|18\s+or\s+older|over\s+18|18\s+years?\s+old|age\s+verification|age\s+confirmation|"
-    r"verify\s+your\s+age|confirm\s+your\s+age|must\s+be\s+(?:at\s+least\s+)?18|are\s+you\s+18)",
+    r"(?:18\s*\+|18\s+or\s+older|over\s+18|über\s+18|18\s+years?\s+old|18\s+jahre\s+alt|"
+    r"age\s+verification|age\s+confirmation|verify\s+your\s+age|confirm\s+your\s+age|"
+    r"must\s+be\s+(?:at\s+least\s+)?18|are\s+you\s+18|volljährig)",
     re.IGNORECASE,
 )
 AGE_ACTION = re.compile(
-    r"(?:\bi\s+am\b|\bi'm\b|\byes\b|\benter\b|\bcontinue\b|\bconfirm\b|\bagree\b|\baccept\b|"
-    r"18\s*\+|over\s+18|legal\s+age)",
+    r"(?:\bi\s+am\b|\bi'm\b|\byes\b|\bja\b|\benter\b|\bweiter\b|\bcontinue\b|\bconfirm\b|"
+    r"\bbestätigen\b|\bagree\b|\baccept\b|\bakzeptieren\b|\bentrar\b|\bentrer\b|"
+    r"18\s*\+|over\s+18|über\s+18|18\s+years?\s+old|18\s+jahre\s+alt|legal\s+age|volljährig)",
+    re.IGNORECASE,
+)
+AGE_EXPLICIT_ACTION = re.compile(
+    r"(?:\bi\s+am\b.{0,32}(?:18|adult|legal)|\bi'm\b.{0,32}(?:18|adult|legal)|"
+    r"18\s*\+|over\s+18|über\s+18|18\s+years?\s+old|18\s+jahre\s+alt|legal\s+age|volljährig)",
     re.IGNORECASE,
 )
 AGE_CONTROL_SELECTOR = (
@@ -59,19 +66,27 @@ def _inspect_age_gate(page) -> tuple[bool, list[tuple[int, int, str]], str]:
     script = f"""() => {{
       const body = document.body?.innerText || '';
       const selectors = {AGE_CONTROL_SELECTOR!r};
-      const controls = [...document.querySelectorAll(selectors)].map((el, index) => {{
+      const semanticSelector = 'button, a, input[type=button], input[type=submit], input[type=checkbox], [role=button]';
+      const all = [...document.querySelectorAll('*')];
+      const controls = all.map((el, index) => {{
         const style = getComputedStyle(el), rect = el.getBoundingClientRect();
         if (style.visibility === 'hidden' || style.display === 'none' || rect.width <= 0 || rect.height <= 0) return null;
+        const semantic = el.matches(semanticSelector), custom = el.matches('[onclick], [tabindex]'), pointer = style.cursor === 'pointer';
+        if (!el.matches(selectors) && !pointer) return null;
         const labels = el.labels ? [...el.labels].map(label => label.innerText || '').join(' ') : '';
         const text = [el.innerText, el.value, el.getAttribute('aria-label'), el.getAttribute('title'), labels,
           el.getAttribute('name'), el.id, el.getAttribute('data-testid')].filter(Boolean).join(' ').trim();
-        return {{index, label: text}};
+        let depth = 0;
+        for (let node = el; node; node = node.parentElement) depth++;
+        return {{index, label: text, semantic, custom, pointer, depth}};
       }}).filter(Boolean);
       return {{body, controls}};
     }}"""
     frames = list(getattr(page, "frames", [page])) or [page]
     gate_message = ""
-    actions: list[tuple[int, int, str]] = []
+    candidates: dict[tuple[int, str], tuple[int, int, str]] = {}
+    candidate_scores: dict[tuple[int, str], int] = {}
+    candidate_semantic: dict[tuple[int, str], bool] = {}
     for frame_index, frame in enumerate(frames):
         try:
             state = frame.evaluate(script)
@@ -87,10 +102,23 @@ def _inspect_age_gate(page) -> tuple[bool, list[tuple[int, int, str]], str]:
         for item in state.get("controls", []):
             if not isinstance(item, dict):
                 continue
-            label = str(item.get("label", ""))
+            label = re.sub(r"\\s+", " ", str(item.get("label", ""))).strip()
             index = item.get("index")
-            if isinstance(index, int) and AGE_ACTION.search(label):
-                actions.append((frame_index, index, label))
+            if not isinstance(index, int) or not AGE_ACTION.search(label):
+                continue
+            key = (frame_index, label.casefold())
+            score = int(bool(item.get("semantic"))) * 100 + int(bool(item.get("pointer"))) * 10 + int(item.get("depth", 0))
+            if score > candidate_scores.get(key, -1):
+                candidates[key] = (frame_index, index, label)
+                candidate_scores[key] = score
+                candidate_semantic[key] = bool(item.get("semantic"))
+    actions = list(candidates.values())
+    explicit = [action for action in actions if AGE_EXPLICIT_ACTION.search(action[2])]
+    semantic = [action for key, action in candidates.items() if candidate_semantic[key]]
+    if len(explicit) == 1:
+        actions = explicit
+    elif len(semantic) == 1:
+        actions = semantic
     return bool(gate_message), actions, gate_message
 
 
@@ -161,7 +189,7 @@ def discover_with_chromium(
                     if len(actions) != 1:
                         raise SourceRejected("Age confirmation was shown, but no single safe confirmation control was identified; nothing was clicked or submitted")
                     frame_index, control_index, _label = actions[0]
-                    controls = page.frames[frame_index].locator(AGE_CONTROL_SELECTOR)
+                    controls = page.frames[frame_index].locator("*")
                     controls.nth(control_index).click(timeout=10_000)
                     try:
                         page.wait_for_function(
