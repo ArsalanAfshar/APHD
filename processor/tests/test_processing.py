@@ -6,8 +6,17 @@ from pathlib import Path
 
 import pytest
 
-from processor.downloader import GIB, require_disk_space
+from processor.downloader import (
+    DEFAULT_MAX_MEDIA_BYTES,
+    GIB,
+    _choose_format,
+    _encode_capped,
+    create_midpoint_thumbnail,
+    prepare_streamable_media,
+    require_disk_space,
+)
 from processor.ranking import rank_media
+from processor.source.pornhub import MediaMetadata
 from processor.verification import verify_file
 
 
@@ -36,6 +45,117 @@ def test_disk_budget_requires_three_copies_plus_reserve(tmp_path: Path, monkeypa
     monkeypatch.setattr("processor.downloader.shutil.disk_usage", lambda _: usage._replace(free=3 * GIB + 3 * 1024 - 1))
     with pytest.raises(OSError, match="Insufficient runner disk"):
         require_disk_space(tmp_path, 1024)
+
+
+def _metadata(formats: list[dict]) -> MediaMetadata:
+    return MediaMetadata(
+        external_id="video-1", canonical_url="https://www.pornhub.com/view_video.php?viewkey=video-1",
+        title="fixture", creator_id="creator-1", description=None, published_at=None,
+        duration_seconds=600, quality=None, mime_type=None, estimated_size=500 * 1024**2,
+        raw={"duration": 600, "formats": formats},
+    )
+
+
+def test_format_selection_prioritizes_quality_that_fits_cap():
+    metadata = _metadata([
+        {"format_id": "720", "height": 720, "vcodec": "avc1", "acodec": "none", "filesize": 350 * 1024**2, "tbr": 4000},
+        {"format_id": "480", "height": 480, "vcodec": "avc1", "acodec": "none", "filesize": 180 * 1024**2, "tbr": 2000},
+        {"format_id": "360", "height": 360, "vcodec": "avc1", "acodec": "none", "filesize": 100 * 1024**2, "tbr": 1000},
+        {"format_id": "audio", "vcodec": "none", "acodec": "aac", "filesize": 10 * 1024**2, "abr": 128},
+    ])
+    selected, estimate = _choose_format(
+        metadata, max_bytes=200 * 1024**2, source_max_bytes=GIB, fallback="fallback",
+    )
+    assert selected == "480+audio"
+    assert estimate == 190 * 1024**2
+
+
+def test_format_selection_falls_back_to_source_for_360p_transcode():
+    metadata = _metadata([
+        {"format_id": "1080", "height": 1080, "vcodec": "avc1", "acodec": "aac", "filesize": 700 * 1024**2, "tbr": 9000},
+        {"format_id": "720", "height": 720, "vcodec": "avc1", "acodec": "aac", "filesize": 500 * 1024**2, "tbr": 6000},
+    ])
+    selected, estimate = _choose_format(
+        metadata, max_bytes=DEFAULT_MAX_MEDIA_BYTES, source_max_bytes=GIB, fallback="fallback",
+    )
+    assert selected == "1080"
+    assert estimate == 700 * 1024**2
+
+
+def test_unknown_format_sizes_use_size_filtered_quality_fallback():
+    metadata = _metadata([
+        {"format_id": "720", "height": 720, "vcodec": "avc1", "acodec": "aac"},
+        {"format_id": "480", "height": 480, "vcodec": "avc1", "acodec": "aac"},
+    ])
+    selected, estimate = _choose_format(
+        metadata, max_bytes=DEFAULT_MAX_MEDIA_BYTES, source_max_bytes=GIB, fallback="fallback",
+    )
+    assert estimate is None
+    assert "best[height<=720][height>480][filesize<=419430400]" in selected
+    assert "best[height<=480][height>360][filesize<=419430400]" in selected
+
+
+def test_format_selection_rejects_sources_above_download_ceiling():
+    metadata = _metadata([
+        {"format_id": "720", "height": 720, "vcodec": "avc1", "acodec": "aac", "filesize": GIB + 1},
+    ])
+    with pytest.raises(ValueError, match="download ceiling"):
+        _choose_format(metadata, max_bytes=DEFAULT_MAX_MEDIA_BYTES, source_max_bytes=GIB, fallback="fallback")
+
+
+def test_encode_retries_with_lower_bitrate_until_under_hard_cap(tmp_path: Path, monkeypatch):
+    source, output = tmp_path / "source.webm", tmp_path / "output.mp4"
+    source.write_bytes(b"source")
+    calls = []
+
+    def fake_ffmpeg(args: list[str]) -> None:
+        calls.append(args)
+        output.write_bytes(b"x" * (120 if len(calls) == 1 else 80))
+
+    monkeypatch.setattr("processor.downloader._run_ffmpeg", fake_ffmpeg)
+    _encode_capped(source, output, max_bytes=100, duration=600, target_height=360)
+    assert len(calls) == 2
+    assert output.stat().st_size == 80
+    assert "scale=-2:360:force_original_aspect_ratio=decrease" in calls[0]
+    assert "2" in calls[0]
+
+
+def test_missing_thumbnail_is_captured_from_video_midpoint(tmp_path: Path, monkeypatch):
+    video = tmp_path / "video.mp4"
+    output = tmp_path / "frame.jpg"
+    video.write_bytes(b"video")
+    calls = []
+
+    def fake_ffmpeg(args: list[str]) -> None:
+        calls.append(args)
+        output.write_bytes(b"x" * (600_000 if len(calls) == 1 else 200_000))
+
+    monkeypatch.setattr("processor.downloader._run_ffmpeg", fake_ffmpeg)
+    assert create_midpoint_thumbnail(video, output, duration_seconds=120) == output
+    assert output.stat().st_size == 200_000
+    assert calls[0][calls[0].index("-ss") + 1] == "60.000"
+    assert "-threads" in calls[0] and calls[0][calls[0].index("-threads") + 1] == "1"
+
+
+def test_prepare_streamable_transcodes_unsupported_video_to_h264_mp4(tmp_path: Path, monkeypatch):
+    source = tmp_path / "source.webm"
+    source.write_bytes(b"webm")
+    from processor.downloader import VideoFileInfo
+
+    probes = iter([
+        VideoFileInfo(120, 1920, 1080, "vp9", "opus", "matroska,webm"),
+        VideoFileInfo(120, 640, 360, "h264", "aac", "mov,mp4,m4a,3gp,3g2,mj2"),
+    ])
+    monkeypatch.setattr("processor.downloader.probe_video", lambda path: next(probes))
+
+    def fake_encode(src: Path, dst: Path, *, max_bytes: int, duration: int, target_height: int) -> None:
+        assert target_height == 360
+        dst.write_bytes(b"prepared")
+
+    monkeypatch.setattr("processor.downloader._encode_capped", fake_encode)
+    result = prepare_streamable_media(source, tmp_path, max_bytes=DEFAULT_MAX_MEDIA_BYTES, force_360=True)
+    assert result.suffix == ".mp4"
+    assert result.stat().st_size == len(b"prepared")
 
 
 def test_ranking_prefers_popular_recent_items():
