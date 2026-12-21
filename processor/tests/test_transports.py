@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
 
 from processor.cli import _transport
 from processor.transports.bot_api import BOT_API_UPLOAD_LIMIT, BotApiTransport
-from processor.transports.mtproto import MtprotoTransport
+from processor.transports.mtproto import MtprotoTransport, _upload_file_parallel
 
 
 def test_processor_transport_is_mtproto_only(monkeypatch: pytest.MonkeyPatch):
@@ -22,6 +23,35 @@ def test_processor_rejects_non_mtproto_transport(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("UPLOAD_TRANSPORT", choice)
     with pytest.raises(ValueError, match="must be mtproto"):
         _transport()
+
+
+def test_large_mtproto_upload_uses_bounded_parallel_parts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    path = tmp_path / "large.mp4"
+    with path.open("wb") as handle:
+        handle.truncate(10 * 1024 * 1024 + 1)
+    monkeypatch.setenv("TELEGRAM_UPLOAD_PARTS_IN_FLIGHT", "3")
+
+    class FakeClient:
+        def __init__(self):
+            self.active = 0
+            self.max_active = 0
+            self.parts: list[int] = []
+
+        async def __call__(self, request):
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            await asyncio.sleep(0.001)
+            self.parts.append(request.file_part)
+            self.active -= 1
+            return True
+
+    client = FakeClient()
+    result = asyncio.run(_upload_file_parallel(client, path))
+
+    assert result.parts == 21
+    assert result.name == "large.mp4"
+    assert sorted(client.parts) == list(range(21))
+    assert 1 < client.max_active <= 3
 
 
 def test_bot_api_rejects_files_over_hosted_upload_limit(tmp_path: Path):

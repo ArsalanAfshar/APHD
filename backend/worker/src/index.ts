@@ -15,7 +15,7 @@ const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' };
 const MAX_TOKEN_LENGTH = 64;
 const MAX_MEDIA_BYTES_HARD_LIMIT = 400 * 1024 * 1024;
 const MAX_SOURCE_MEDIA_BYTES_HARD_LIMIT = 1024 * 1024 * 1024;
-const CHANNEL_CAPTION = '@Porn_Archive_18';
+const CHANNEL_IDENTIFIER = '@Porn_Archive_18';
 const SETTING_KEYS = new Set([
   'system_enabled', 'manual_approval', 'publishing_paused', 'preview_enabled', 'private_delivery_enabled',
   'deletion_seconds', 'token_ttl_seconds', 'max_requests_per_hour', 'reusable_tokens',
@@ -31,6 +31,59 @@ async function setting<T>(env: Env, key: string, fallback: T): Promise<T> {
   if (!row) return fallback;
   try { return JSON.parse(row.value_json) as T; } catch { return fallback; }
 }
+function formatVideoDuration(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) return 'نامشخص';
+  const total = Math.floor(seconds);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const remainder = total % 60;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`;
+}
+
+function truncateUtf16(value: string, maxUnits: number): string {
+  let output = '';
+  for (const character of value) {
+    if (output.length + character.length > maxUnits) break;
+    output += character;
+  }
+  return output.trim();
+}
+
+function buildPublicationCaption(title: string, durationSeconds: number | null, categoryName: string | null): string {
+  const duration = formatVideoDuration(durationSeconds);
+  const category = truncateUtf16(categoryName?.trim() || 'عمومی', 120);
+  const details = `⏱ مدت: ${duration}\n\n📂 دسته‌بندی: ${category}\n\n${CHANNEL_IDENTIFIER}`;
+  const titleLimit = Math.max(1, 1024 - details.length - 2);
+  return `${truncateUtf16(title.trim() || 'بدون عنوان', titleLimit)}\n\n${details}`;
+}
+
+async function publicationCaptionForMedia(env: Env, mediaId: number): Promise<string> {
+  const media = await env.DB.prepare(`SELECT m.title, m.duration_seconds, c.name AS category_name
+    FROM media m LEFT JOIN categories c ON c.id=m.category_id WHERE m.id=?`).bind(mediaId)
+    .first<{ title: string; duration_seconds: number | null; category_name: string | null }>();
+  return media ? buildPublicationCaption(media.title, media.duration_seconds, media.category_name) : CHANNEL_IDENTIFIER;
+}
+
+async function ensureDownloadToken(env: Env, mediaId: number): Promise<string> {
+  const current = await env.DB.prepare(`SELECT token_ciphertext FROM access_tokens
+    WHERE media_id=? AND revoked_at IS NULL
+      AND (expires_at IS NULL OR expires_at>CURRENT_TIMESTAMP)
+      AND (reusable=1 OR use_count=0)
+    ORDER BY id DESC LIMIT 1`).bind(mediaId).first<{ token_ciphertext: string }>();
+  if (current) return decryptToken(current.token_ciphertext, env);
+
+  const token = newAccessToken();
+  const tokenHash = await sha256Hex(token);
+  const ciphertext = await encryptToken(token, env);
+  const ttl = await setting<number>(env, 'token_ttl_seconds', 2592000);
+  const safeTtl = Number.isSafeInteger(ttl) ? Math.max(60, Math.min(ttl, 31536000)) : 2592000;
+  const reusable = await setting(env, 'reusable_tokens', false);
+  const expiresAt = new Date(Date.now() + safeTtl * 1000).toISOString().replace('T', ' ').replace('Z', '').slice(0, 19);
+  await env.DB.prepare(`INSERT INTO access_tokens (media_id, token_hash, token_ciphertext, expires_at, reusable)
+    VALUES (?, ?, ?, ?, ?)`).bind(mediaId, tokenHash, ciphertext, expiresAt, reusable ? 1 : 0).run();
+  return token;
+}
+
 async function mediaByteCap(env: Env): Promise<number> {
   const configured = await setting<number>(env, 'max_media_bytes', MAX_MEDIA_BYTES_HARD_LIMIT);
   return Number.isSafeInteger(configured) && configured > 0
@@ -415,11 +468,11 @@ async function handleAdmin(env: Env, user: TgUser, chatId: number, text: string)
     return;
   }
   if (command === '/caption_sync') {
-    await env.DB.prepare("UPDATE publications SET caption_sync_attempts=0 WHERE status='published' AND COALESCE(caption, '')<>?").bind(CHANNEL_CAPTION).run();
+    await env.DB.prepare("UPDATE publications SET caption=NULL, caption_sync_attempts=0 WHERE status='published' AND telegram_message_id IS NOT NULL").run();
     await env.DB.prepare(`INSERT INTO system_settings (key, value_json, updated_by) VALUES ('caption_sync_pending', 'true', ?)
       ON CONFLICT(key) DO UPDATE SET value_json='true', updated_by=excluded.updated_by, updated_at=CURRENT_TIMESTAMP`).bind(user.id).run();
     const result = await synchronizePublishedCaptions(env, 20);
-    await respondTelegram(env, chatId, `کپشن ${result.updated} پست به‌روزرسانی شد؛ باقی‌مانده: ${result.remaining}. ادامه در اجرای زمان‌بندی‌شده انجام می‌شود.`);
+    await respondTelegram(env, chatId, `قالب کپشن و دکمهٔ دانلود برای ${result.updated} پست اصلاح شد؛ باقی‌مانده: ${result.remaining}. ادامه در اجرای زمان‌بندی‌شده انجام می‌شود.`);
     return;
   }
   if (command === '/status') {
@@ -510,8 +563,13 @@ async function handleAdmin(env: Env, user: TgUser, chatId: number, text: string)
     const result = await env.DB.prepare("UPDATE media SET status='ready', updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='approved'").bind(mediaId).run();
     if ((result.meta.changes ?? 0) !== 1) { await respondTelegram(env, chatId, 'رسانه در وضعیت تأییدشدنی نیست.'); return; }
     await env.DB.prepare("INSERT OR IGNORE INTO jobs (kind, idempotency_key, media_id, status, payload_json) VALUES ('publish', ?, ?, 'queued', '{}')").bind(`publish:${mediaId}`, mediaId).run();
-    await env.DB.prepare("INSERT OR IGNORE INTO publications (media_id, channel_id, status, caption) VALUES (?, ?, 'pending', ?)").bind(mediaId, Number(env.PUBLIC_CHANNEL_ID), CHANNEL_CAPTION).run();
-    await preparePublicationTiming(env, mediaId, CHANNEL_CAPTION);
+    const details = await env.DB.prepare(`SELECT m.title, m.duration_seconds, c.name AS category_name
+      FROM media m LEFT JOIN categories c ON c.id=m.category_id WHERE m.id=?`).bind(mediaId)
+      .first<{ title: string; duration_seconds: number | null; category_name: string | null }>();
+    if (!details) throw new Error('approved media details missing');
+    const caption = buildPublicationCaption(details.title, details.duration_seconds, details.category_name);
+    await env.DB.prepare("INSERT OR IGNORE INTO publications (media_id, channel_id, status, caption) VALUES (?, ?, 'pending', ?)").bind(mediaId, Number(env.PUBLIC_CHANNEL_ID), caption).run();
+    await preparePublicationTiming(env, mediaId, caption);
     await env.DELIVERY_QUEUE.send({ type: 'publish', media_id: mediaId });
     const scheduled = await env.DB.prepare('SELECT scheduled_at FROM publications WHERE media_id=? AND status=\'pending\' ORDER BY id DESC LIMIT 1').bind(mediaId).first<{ scheduled_at: string | null }>();
     const slotLabel = scheduled?.scheduled_at ? new Intl.DateTimeFormat('fa-IR', { timeZone: 'Asia/Tehran', dateStyle: 'short', timeStyle: 'short' }).format(new Date(scheduled.scheduled_at.replace(' ', 'T') + 'Z')) : 'نامشخص';
@@ -1191,9 +1249,10 @@ async function handleIngest(request: Request, env: Env): Promise<Response> {
   if (!manualApproval) {
     await env.DB.prepare("INSERT INTO jobs (kind, idempotency_key, media_id, status, payload_json) VALUES ('publish', ?, ?, 'queued', '{}')")
       .bind(`publish:${mediaId}`, mediaId).run();
+    const caption = buildPublicationCaption(input.title, input.duration_seconds ?? null, categorySlug);
     await env.DB.prepare('INSERT INTO publications (media_id, channel_id, status, caption) VALUES (?, ?, ?, ?)')
-      .bind(mediaId, Number(env.PUBLIC_CHANNEL_ID), 'pending', CHANNEL_CAPTION).run();
-    await preparePublicationTiming(env, mediaId, CHANNEL_CAPTION);
+      .bind(mediaId, Number(env.PUBLIC_CHANNEL_ID), 'pending', caption).run();
+    await preparePublicationTiming(env, mediaId, caption);
     await env.DELIVERY_QUEUE.send({ type: 'publish', media_id: mediaId });
   }
   await env.DB.prepare("UPDATE jobs SET status='succeeded', lease_until=NULL, last_error=NULL, updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=? AND kind='process'").bind(processingKey).run();
@@ -1219,7 +1278,7 @@ async function publishMedia(env: Env, mediaId: number, forceImmediate = false): 
   if (!publication) return null;
   if (!publication.scheduled_at) {
     if (!forceImmediate && await publicationMode(env) === 'scheduled') {
-      await reservePublicationSlot(env, mediaId, publication.caption ?? CHANNEL_CAPTION);
+      await reservePublicationSlot(env, mediaId, publication.caption ?? await publicationCaptionForMedia(env, mediaId));
       return 60;
     }
   } else {
@@ -1239,10 +1298,10 @@ async function publishMedia(env: Env, mediaId: number, forceImmediate = false): 
   if ((claimed.meta.changes ?? 0) !== 1) return null;
   await env.DB.prepare("UPDATE jobs SET status='running', attempts=attempts+1, lease_until=datetime('now', '+120 seconds'), updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=? AND status IN ('queued', 'running')")
     .bind(`publish:${mediaId}`).run();
-  const media = await env.DB.prepare(`SELECT m.title, m.category_id, m.duration_seconds, m.quality, m.thumbnail_url, t.token_ciphertext, p.id AS publication_id
-    FROM media m JOIN access_tokens t ON t.media_id=m.id JOIN publications p ON p.media_id=m.id
-    WHERE m.id=? ORDER BY t.id LIMIT 1`).bind(mediaId).first<{
-      title: string; category_id: number | null; duration_seconds: number | null; quality: string | null; thumbnail_url: string | null; token_ciphertext: string; publication_id: number;
+  const media = await env.DB.prepare(`SELECT m.title, m.duration_seconds, m.thumbnail_url, c.name AS category_name, p.id AS publication_id
+    FROM media m LEFT JOIN categories c ON c.id=m.category_id JOIN publications p ON p.media_id=m.id
+    WHERE m.id=? AND p.status IN ('pending','failed') ORDER BY p.id DESC LIMIT 1`).bind(mediaId).first<{
+      title: string; duration_seconds: number | null; thumbnail_url: string | null; category_name: string | null; publication_id: number;
     }>();
   if (!media || !media.thumbnail_url) {
     await env.DB.batch([
@@ -1251,19 +1310,19 @@ async function publishMedia(env: Env, mediaId: number, forceImmediate = false): 
     ]);
     return null;
   }
-  const token = await decryptToken(media.token_ciphertext, env);
-  const caption = CHANNEL_CAPTION;
+  const token = await ensureDownloadToken(env, mediaId);
+  const caption = buildPublicationCaption(media.title, media.duration_seconds, media.category_name);
   const photoReference = media.thumbnail_url.startsWith('tgfile:')
     ? media.thumbnail_url.slice('tgfile:'.length)
     : media.thumbnail_url;
   try {
-    const keyboard = { inline_keyboard: [[{ text: 'مشاهده فیلم', url: `https://t.me/${env.TELEGRAM_BOT_USERNAME}?start=${token}` }]] };
+    const keyboard = { inline_keyboard: [[{ text: '⬇️ دانلود', url: `https://t.me/${env.TELEGRAM_BOT_USERNAME}?start=${token}` }]] };
     const sent = await telegramCall<{ message_id: number }>(env, 'sendPhoto', {
       chat_id: env.PUBLIC_CHANNEL_ID, photo: photoReference, caption, reply_markup: keyboard,
     });
     await env.DB.batch([
       env.DB.prepare("UPDATE media SET status='published', updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='publishing'").bind(mediaId),
-      env.DB.prepare("UPDATE publications SET status='published', telegram_message_id=?, caption=?, published_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'").bind(sent.message_id, CHANNEL_CAPTION, media.publication_id),
+      env.DB.prepare("UPDATE publications SET status='published', telegram_message_id=?, caption=?, published_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'").bind(sent.message_id, caption, media.publication_id),
       env.DB.prepare("UPDATE jobs SET status='succeeded', lease_until=NULL, updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=?").bind(`publish:${mediaId}`),
     ]);
     await audit(env, 'media_published', null, 'media', String(mediaId), { message_id: sent.message_id });
@@ -1522,35 +1581,53 @@ async function handleQueue(batch: QueueBatch<QueueMessage>, env: Env) {
 }
 
 async function synchronizePublishedCaptions(env: Env, limit = 20): Promise<{ updated: number; remaining: number }> {
-  const rows = await env.DB.prepare(`SELECT id, channel_id, telegram_message_id FROM publications
-    WHERE status='published' AND telegram_message_id IS NOT NULL AND COALESCE(caption, '')<>?
-      AND caption_sync_attempts < 5 ORDER BY id LIMIT ?`)
-    .bind(CHANNEL_CAPTION, limit).all<{ id: number; channel_id: number; telegram_message_id: number }>();
+  const rows = await env.DB.prepare(`SELECT p.id, p.media_id, p.channel_id, p.telegram_message_id,
+      m.title, m.duration_seconds, c.name AS category_name
+    FROM publications p JOIN media m ON m.id=p.media_id LEFT JOIN categories c ON c.id=m.category_id
+    WHERE p.status='published' AND p.telegram_message_id IS NOT NULL AND p.caption IS NULL
+      AND p.caption_sync_attempts < 5 ORDER BY p.id LIMIT ?`)
+    .bind(limit).all<{
+      id: number; media_id: number; channel_id: number; telegram_message_id: number;
+      title: string; duration_seconds: number | null; category_name: string | null;
+    }>();
   let updated = 0;
   for (const row of rows.results ?? []) {
+    const caption = buildPublicationCaption(row.title, row.duration_seconds, row.category_name);
     try {
+      const token = await ensureDownloadToken(env, row.media_id);
       await telegramCall(env, 'editMessageCaption', {
-        chat_id: row.channel_id, message_id: row.telegram_message_id, caption: CHANNEL_CAPTION,
+        chat_id: row.channel_id,
+        message_id: row.telegram_message_id,
+        caption,
+        reply_markup: { inline_keyboard: [[{
+          text: '⬇️ دانلود', url: `https://t.me/${env.TELEGRAM_BOT_USERNAME}?start=${token}`,
+        }]] },
       });
       await env.DB.prepare('UPDATE publications SET caption=?, caption_sync_attempts=0 WHERE id=?')
-        .bind(CHANNEL_CAPTION, row.id).run();
+        .bind(caption, row.id).run();
       updated += 1;
     } catch (error) {
+      if (error instanceof TelegramError && /message is not modified/i.test(error.message)) {
+        await env.DB.prepare('UPDATE publications SET caption=?, caption_sync_attempts=0 WHERE id=?')
+          .bind(caption, row.id).run();
+        updated += 1;
+        continue;
+      }
       await env.DB.prepare('UPDATE publications SET caption_sync_attempts=caption_sync_attempts+1 WHERE id=?').bind(row.id).run();
       console.error('published_caption_sync_failed', row.id, error instanceof Error ? error.message.slice(0, 160) : 'unknown');
     }
   }
   const remaining = await env.DB.prepare(`SELECT COUNT(*) AS count FROM publications
-    WHERE status='published' AND telegram_message_id IS NOT NULL AND COALESCE(caption, '')<>? AND caption_sync_attempts < 5`)
-    .bind(CHANNEL_CAPTION).first<{ count: number }>();
+    WHERE status='published' AND telegram_message_id IS NOT NULL AND caption IS NULL AND caption_sync_attempts < 5`)
+    .first<{ count: number }>();
   if ((remaining?.count ?? 0) === 0) {
     await env.DB.prepare(`INSERT INTO system_settings (key, value_json) VALUES ('caption_sync_pending', 'false')
       ON CONFLICT(key) DO UPDATE SET value_json='false', updated_at=CURRENT_TIMESTAMP`).run();
     const exhausted = await env.DB.prepare(`SELECT COUNT(*) AS count FROM publications
-      WHERE status='published' AND telegram_message_id IS NOT NULL AND COALESCE(caption, '')<>? AND caption_sync_attempts >= 5`)
-      .bind(CHANNEL_CAPTION).first<{ count: number }>();
+      WHERE status='published' AND telegram_message_id IS NOT NULL AND caption IS NULL AND caption_sync_attempts >= 5`)
+      .first<{ count: number }>();
     if ((exhausted?.count ?? 0) > 0) {
-      try { await sendText(env, env.TELEGRAM_ADMIN_ID, `به‌روزرسانی کپشن ${exhausted?.count} پست قدیمی پس از چند تلاش ناموفق ماند؛ /caption_sync برای تلاش دوباره.`); }
+      try { await sendText(env, env.TELEGRAM_ADMIN_ID, `اصلاح قالب کپشن و دکمهٔ دانلود ${exhausted?.count} پست پس از چند تلاش ناموفق ماند؛ /caption_sync برای تلاش دوباره.`); }
       catch { console.error('caption_sync_failure_notice_failed'); }
     }
   }
@@ -1573,13 +1650,14 @@ async function scheduled(_controller: ScheduledController, env: Env) {
   for (const item of pendingDeliveries.results ?? []) await env.DELIVERY_QUEUE.send({ type: 'deliver', delivery_id: item.id });
   const mode = await publicationMode(env);
   if (mode === 'scheduled') {
-    const unscheduled = await env.DB.prepare(`SELECT p.media_id, p.caption FROM publications p JOIN media m ON m.id=p.media_id
+    const unscheduled = await env.DB.prepare(`SELECT p.media_id, m.title, m.duration_seconds, c.name AS category_name
+      FROM publications p JOIN media m ON m.id=p.media_id LEFT JOIN categories c ON c.id=m.category_id
       WHERE p.status='pending' AND p.scheduled_at IS NULL AND m.status='ready'
         AND NOT EXISTS (SELECT 1 FROM publication_batch_items bi JOIN publication_batches b ON b.id=bi.batch_id
           WHERE bi.media_id=m.id AND b.status IN ('preparing','running'))
-      ORDER BY p.id LIMIT 25`).all<{ media_id: number; caption: string | null }>();
+      ORDER BY p.id LIMIT 25`).all<{ media_id: number; title: string; duration_seconds: number | null; category_name: string | null }>();
     for (const item of unscheduled.results ?? []) {
-      try { await reservePublicationSlot(env, item.media_id, item.caption ?? CHANNEL_CAPTION); }
+      try { await reservePublicationSlot(env, item.media_id, buildPublicationCaption(item.title, item.duration_seconds, item.category_name)); }
       catch (error) { console.error('publication_slot_reservation_failed', item.media_id, error instanceof Error ? error.message : 'unknown'); }
     }
   }

@@ -4,7 +4,10 @@ import sqlite3
 from pathlib import Path
 
 
-SCHEMA = Path(__file__).parents[1] / "database" / "migrations" / "0001_initial.sql"
+ROOT = Path(__file__).parents[1]
+SCHEMA = ROOT / "database" / "migrations" / "0001_initial.sql"
+CAPTION_COLUMN_MIGRATION = ROOT / "database" / "migrations" / "0007_immediate_publication_caption_thumbnails.sql"
+CAPTION_TEMPLATE_MIGRATION = ROOT / "database" / "migrations" / "0009_restore_publication_caption_template.sql"
 
 
 def database() -> sqlite3.Connection:
@@ -45,6 +48,25 @@ def test_deletion_task_has_one_canonical_state_and_duplicate_guard():
     first = db.execute("UPDATE deletion_tasks SET status='leased' WHERE id=1 AND status='scheduled'").rowcount
     second = db.execute("UPDATE deletion_tasks SET status='leased' WHERE id=1 AND status='scheduled'").rowcount
     assert (first, second) == (1, 0)
+
+
+def test_caption_migration_restores_queued_template_and_schedules_published_edits():
+    db = database()
+    db.executescript(CAPTION_COLUMN_MIGRATION.read_text(encoding="utf-8"))
+    db.execute("INSERT INTO categories (slug, name) VALUES ('clips', 'کلیپ')")
+    db.execute("INSERT INTO sources (adapter_key, creator_id, display_name, authorization_basis, redistribution_confirmed) VALUES ('pornhub','c1','c1','documented license',1)")
+    db.execute("INSERT INTO media (source_id, category_id, external_id, canonical_url, title, creator_id, status, duration_seconds) VALUES (1,2,'queued','https://www.pornhub.com/view_video.php?viewkey=q1','عنوان صف','c1','ready',3723)")
+    db.execute("INSERT INTO media (source_id, category_id, external_id, canonical_url, title, creator_id, status, duration_seconds) VALUES (1,1,'posted','https://www.pornhub.com/view_video.php?viewkey=p1','عنوان قبلی','c1','published',95)")
+    db.execute("INSERT INTO publications (media_id, channel_id, status, caption) VALUES (1,-100123,'pending','@Porn_Archive_18')")
+    db.execute("INSERT INTO publications (media_id, channel_id, telegram_message_id, status, caption) VALUES (2,-100123,987,'published','@Porn_Archive_18')")
+
+    db.executescript(CAPTION_TEMPLATE_MIGRATION.read_text(encoding="utf-8"))
+
+    pending = db.execute("SELECT caption FROM publications WHERE media_id=1").fetchone()[0]
+    assert pending == "عنوان صف\n\n⏱ مدت: 01:02:03\n\n📂 دسته‌بندی: کلیپ\n\n@Porn_Archive_18"
+    published = db.execute("SELECT caption, caption_sync_attempts FROM publications WHERE media_id=2").fetchone()
+    assert tuple(published) == (None, 0)
+    assert db.execute("SELECT value_json FROM system_settings WHERE key='caption_sync_pending'").fetchone()[0] == "true"
 
 
 def test_access_tokens_are_unique_and_processed_updates_are_idempotent():
