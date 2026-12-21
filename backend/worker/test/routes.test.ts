@@ -91,6 +91,32 @@ describe('HTTP security boundaries', () => {
     expect(response.status).toBe(422);
     expect(await response.json()).toEqual({ error: 'popularity_or_recency_filter_failed' });
   });
+  it('treats a null estimated size as unknown rather than invalid', async () => {
+    const mockDb = {
+      prepare(sql: string) {
+        return {
+          bind() {
+            return {
+              async first() {
+                if (sql.includes('FROM sources')) return { id: 1 };
+                return null;
+              },
+              async run() { return { meta: { changes: 0 } }; },
+            };
+          },
+        };
+      },
+    } as unknown as Env['DB'];
+    const today = new Date().toISOString().slice(0, 10);
+    const response = await worker.fetch(new Request('https://worker.test/internal/media/check', {
+      method: 'POST', headers: { 'content-type': 'application/json', 'X-Processor-Key': 'processor-secret' },
+      body: JSON.stringify({ creator_id: 'creator', external_id: 'video',
+        canonical_url: 'https://www.pornhub.com/view_video.php?viewkey=video',
+        view_count: 60000, published_at: today, estimated_size: null }),
+    }), { ...env, DB: mockDb });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ authorized: true, duplicate: false });
+  });
   it('rejects Bot API-backed archive records; storage uploads must use MTProto', async () => {
     const response = await worker.fetch(new Request('https://worker.test/internal/media/ingest', {
       method: 'POST', headers: { 'content-type': 'application/json', 'X-Processor-Key': 'processor-secret' },
