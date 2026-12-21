@@ -50,6 +50,7 @@ class FakePage:
             "https://example.com/view_video.php?viewkey=bad",
         ]
         self.confirm_clicked = False
+        self.frames = [self]
 
     def goto(self, _url, **_kwargs):
         return FakeResponse()
@@ -143,6 +144,20 @@ def test_age_gate_shows_only_local_confirmation_then_clicks_gate(monkeypatch):
     assert browser.closed is True
 
 
+def test_age_gate_control_in_embedded_frame_is_found_and_confirmed(monkeypatch):
+    page = FakePage({"body": "You must be 18 years old or older to enter", "controls": []})
+    embedded_frame = FakePage({
+        "body": "",
+        "controls": [{"index": 0, "label": "I am 18 or older"}],
+    })
+    page.frames = [page, embedded_frame]
+    browser, _context = fake_playwright(monkeypatch, page)
+    config = DiscoveryConfig(max_results=1, max_scan=1, discovery_urls=("https://www.pornhub.com/video?o=mr",))
+    result = discover_with_chromium(config, age_confirm=lambda _prompt: True)
+    assert result == ["https://www.pornhub.com/view_video.php?viewkey=video1"]
+    assert browser.closed is True
+
+
 def test_declining_age_gate_submits_no_urls(monkeypatch):
     page = FakePage({
         "body": "Age verification: 18 or older",
@@ -185,6 +200,8 @@ def test_browser_route_blocks_images_and_media_but_continues_documents(monkeypat
 def test_age_gate_without_one_clear_confirmation_control_fails_closed(monkeypatch):
     page = FakePage({"body": "You need to be 18 or older", "controls": []})
     fake_playwright(monkeypatch, page)
+    prompts = []
     config = DiscoveryConfig(max_results=1, max_scan=1, discovery_urls=("https://www.pornhub.com/video?o=mr",))
     with pytest.raises(SourceRejected, match="no single safe confirmation"):
-        discover_with_chromium(config, age_confirm=lambda _prompt: True)
+        discover_with_chromium(config, age_confirm=lambda prompt: prompts.append(prompt) or True)
+    assert prompts == ["You need to be 18 or older"]

@@ -5,7 +5,7 @@ set "DISCOVERY_BATCH_SIZE=200"
 
 where py >nul 2>nul
 if errorlevel 1 (
-  echo Python Launcher (py) was not found. Install Python 3.12 and try again.
+  echo Python Launcher was not found. Install Python 3.12 and try again.
   pause
   exit /b 2
 )
