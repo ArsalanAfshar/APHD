@@ -238,8 +238,16 @@ interface IngestRequest {
   metadata?: Record<string, unknown>;
 }
 function validPornhubUrl(raw: string): boolean {
-  try { const url = new URL(raw); return url.protocol === 'https:' && (url.hostname === 'pornhub.com' || url.hostname.endsWith('.pornhub.com')) && !url.username && !url.password; }
-  catch { return false; }
+  try {
+    const url = new URL(raw);
+    return url.protocol === 'https:' && (url.hostname === 'pornhub.com' || url.hostname.endsWith('.pornhub.com')) &&
+      !url.username && !url.password && (url.port === '' || url.port === '443');
+  } catch { return false; }
+}
+function validPornhubVideoUrl(raw: string): boolean {
+  if (!validPornhubUrl(raw)) return false;
+  const url = new URL(raw);
+  return Boolean(url.searchParams.get('viewkey')?.trim()) || url.pathname.startsWith('/embed/') || url.pathname === '/video/show';
 }
 function validPopularity(viewCount: unknown, publishedAt: unknown): boolean {
   if (!Number.isSafeInteger(viewCount) || Number(viewCount) < 50000 || typeof publishedAt !== 'string') return false;
@@ -349,6 +357,65 @@ async function handleDiscoveryResult(request: Request, env: Env, outcome: 'compl
   }
   const error = String(input.error ?? 'processing failed').slice(0, 300);
   const result = await env.DB.prepare(`UPDATE discovery_candidates SET
+      status=CASE WHEN attempts >= ? THEN 'dead' ELSE 'queued' END,
+      available_at=datetime('now', '+300 seconds'), lease_until=NULL, last_error=?, updated_at=CURRENT_TIMESTAMP
+    WHERE id=? AND status='leased'`).bind(MAX_DISCOVERY_ATTEMPTS, error, input.candidate_id).run();
+  return json({ ok: true, updated: (result.meta.changes ?? 0) === 1 });
+}
+
+async function handleDiscoveryUrlSubmit(request: Request, env: Env): Promise<Response> {
+  if (!processorAuthorized(request, env)) return json({ error: 'unauthorized' }, 401);
+  let input: { urls?: unknown[] };
+  try { input = await request.json() as typeof input; } catch { return json({ error: 'invalid_json' }, 400); }
+  if (!Array.isArray(input.urls) || input.urls.length < 1 || input.urls.length > MAX_DISCOVERY_BATCH) {
+    return json({ error: 'invalid_batch_size', max_items: MAX_DISCOVERY_BATCH }, 400);
+  }
+  if (input.urls.some((raw) => typeof raw !== 'string' || raw.length > 2048 || !validPornhubVideoUrl(raw))) {
+    return json({ error: 'invalid_candidate_url' }, 400);
+  }
+  let accepted = 0;
+  let duplicates = 0;
+  for (const raw of input.urls as string[]) {
+    const canonicalUrl = new URL(raw).href;
+    const result = await env.DB.prepare(`INSERT OR IGNORE INTO discovery_url_candidates (canonical_url) VALUES (?)`)
+      .bind(canonicalUrl).run();
+    if ((result.meta.changes ?? 0) === 1) accepted += 1;
+    else duplicates += 1;
+  }
+  return json({ ok: true, received: input.urls.length, accepted, duplicates });
+}
+
+async function handleDiscoveryUrlClaim(request: Request, env: Env): Promise<Response> {
+  if (!processorAuthorized(request, env)) return json({ error: 'unauthorized' }, 401);
+  await env.DB.prepare(`UPDATE discovery_url_candidates SET status='dead', lease_until=NULL,
+      last_error=COALESCE(last_error, 'candidate lease expired after max attempts'), updated_at=CURRENT_TIMESTAMP
+    WHERE status='leased' AND lease_until < CURRENT_TIMESTAMP AND attempts >= ?`).bind(MAX_DISCOVERY_ATTEMPTS).run();
+  const candidate = await env.DB.prepare(`SELECT id, canonical_url
+    FROM discovery_url_candidates
+    WHERE attempts < ? AND ((status='queued' AND available_at<=CURRENT_TIMESTAMP)
+      OR (status='leased' AND lease_until<CURRENT_TIMESTAMP))
+    ORDER BY created_at, id LIMIT 1`).bind(MAX_DISCOVERY_ATTEMPTS).first<{ id: number; canonical_url: string }>();
+  if (!candidate) return json({ ok: true, candidate: null });
+  const claimed = await env.DB.prepare(`UPDATE discovery_url_candidates SET status='leased', attempts=attempts+1,
+      lease_until=datetime('now', '+6 hours'), updated_at=CURRENT_TIMESTAMP WHERE id=? AND
+      ((status='queued' AND available_at<=CURRENT_TIMESTAMP) OR (status='leased' AND lease_until<CURRENT_TIMESTAMP))`)
+    .bind(candidate.id).run();
+  if ((claimed.meta.changes ?? 0) !== 1) return json({ ok: true, candidate: null, busy: true });
+  return json({ ok: true, candidate });
+}
+
+async function handleDiscoveryUrlResult(request: Request, env: Env, outcome: 'complete' | 'fail'): Promise<Response> {
+  if (!processorAuthorized(request, env)) return json({ error: 'unauthorized' }, 401);
+  let input: { candidate_id?: number; error?: string };
+  try { input = await request.json() as typeof input; } catch { return json({ error: 'invalid_json' }, 400); }
+  if (!Number.isSafeInteger(input.candidate_id) || (input.candidate_id ?? 0) <= 0) return json({ error: 'invalid_candidate_id' }, 400);
+  if (outcome === 'complete') {
+    const result = await env.DB.prepare("UPDATE discovery_url_candidates SET status='done', lease_until=NULL, last_error=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='leased'")
+      .bind(input.candidate_id).run();
+    return json({ ok: true, completed: (result.meta.changes ?? 0) === 1 });
+  }
+  const error = String(input.error ?? 'processing failed').slice(0, 300);
+  const result = await env.DB.prepare(`UPDATE discovery_url_candidates SET
       status=CASE WHEN attempts >= ? THEN 'dead' ELSE 'queued' END,
       available_at=datetime('now', '+300 seconds'), lease_until=NULL, last_error=?, updated_at=CURRENT_TIMESTAMP
     WHERE id=? AND status='leased'`).bind(MAX_DISCOVERY_ATTEMPTS, error, input.candidate_id).run();
@@ -682,6 +749,10 @@ export default {
     if (request.method === 'POST' && url.pathname === '/internal/discovery/claim') return handleDiscoveryClaim(request, env);
     if (request.method === 'POST' && url.pathname === '/internal/discovery/complete') return handleDiscoveryResult(request, env, 'complete');
     if (request.method === 'POST' && url.pathname === '/internal/discovery/fail') return handleDiscoveryResult(request, env, 'fail');
+    if (request.method === 'POST' && url.pathname === '/internal/discovery/urls/submit') return handleDiscoveryUrlSubmit(request, env);
+    if (request.method === 'POST' && url.pathname === '/internal/discovery/urls/claim') return handleDiscoveryUrlClaim(request, env);
+    if (request.method === 'POST' && url.pathname === '/internal/discovery/urls/complete') return handleDiscoveryUrlResult(request, env, 'complete');
+    if (request.method === 'POST' && url.pathname === '/internal/discovery/urls/fail') return handleDiscoveryUrlResult(request, env, 'fail');
     if (request.method === 'POST' && url.pathname === '/internal/jobs/claim') return handleProcessorJob(request, env, 'claim');
     if (request.method === 'POST' && url.pathname === '/internal/jobs/complete') return handleProcessorJob(request, env, 'complete');
     if (request.method === 'POST' && url.pathname === '/internal/jobs/fail') return handleProcessorJob(request, env, 'fail');

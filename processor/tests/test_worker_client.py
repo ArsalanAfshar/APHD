@@ -31,6 +31,38 @@ def test_submit_discovery_posts_only_bounded_candidate_manifest(monkeypatch):
     assert captured["headers"] == {"X-Processor-Key": "key"}
 
 
+def test_submit_discovery_posts_only_bounded_urls(monkeypatch):
+    monkeypatch.setenv("WORKER_BASE_URL", "https://worker.example")
+    monkeypatch.setenv("PROCESSOR_API_KEY", "key")
+    captured = {}
+
+    def fake_post(url, **kwargs):
+        captured.update(url=url, **kwargs)
+        return FakeResponse({"ok": True, "accepted": 1})
+
+    monkeypatch.setattr("processor.worker_client.requests.post", fake_post)
+    result = WorkerClient().submit_discovery_urls(["https://www.pornhub.com/view_video.php?viewkey=v1"])
+    assert result["accepted"] == 1
+    assert captured["url"] == "https://worker.example/internal/discovery/urls/submit"
+    assert captured["json"] == {"urls": ["https://www.pornhub.com/view_video.php?viewkey=v1"]}
+    assert captured["headers"] == {"X-Processor-Key": "key"}
+
+
+def test_claim_discovery_url_reads_url_only_candidate(monkeypatch):
+    monkeypatch.setenv("WORKER_BASE_URL", "https://worker.example")
+    monkeypatch.setenv("PROCESSOR_API_KEY", "key")
+    expected = {"id": 7, "canonical_url": "https://www.pornhub.com/view_video.php?viewkey=v7"}
+    captured = {}
+
+    def fake_post(url, **kwargs):
+        captured.update(url=url, **kwargs)
+        return FakeResponse({"ok": True, "candidate": expected})
+
+    monkeypatch.setattr("processor.worker_client.requests.post", fake_post)
+    assert WorkerClient().claim_discovery_url() == expected
+    assert captured["url"] == "https://worker.example/internal/discovery/urls/claim"
+
+
 def test_claim_candidate_returns_none_when_queue_empty(monkeypatch):
     monkeypatch.setenv("WORKER_BASE_URL", "https://worker.example")
     monkeypatch.setenv("PROCESSOR_API_KEY", "key")

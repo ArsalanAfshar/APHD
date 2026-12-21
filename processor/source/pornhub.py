@@ -4,12 +4,14 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
-import yt_dlp
-from yt_dlp.networking.impersonate import ImpersonateTarget
-
 from processor.source.cookies import cookiefile_from_env
 
-CHROME_IMPERSONATION = ImpersonateTarget(client="chrome")
+try:
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+except ImportError:  # Keep the local browser-only discovery entry point yt-dlp-free.
+    CHROME_IMPERSONATION = None
+else:
+    CHROME_IMPERSONATION = ImpersonateTarget(client="chrome")
 
 
 class SourceRejected(ValueError):
@@ -63,6 +65,10 @@ class PornhubAdapter:
 
     def inspect(self, url: str) -> MediaMetadata:
         validate_pornhub_url(url)
+        try:
+            import yt_dlp
+        except ImportError as error:
+            raise RuntimeError("yt-dlp is required for metadata inspection and downloads") from error
         with yt_dlp.YoutubeDL(self.options) as ydl:
             info = ydl.extract_info(url, download=False)
         if not isinstance(info, dict):

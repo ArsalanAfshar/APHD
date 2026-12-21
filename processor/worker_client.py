@@ -27,6 +27,51 @@ class WorkerClient:
             raise RuntimeError(f"Worker source check rejected ({response.status_code}): {response.text[:300]}")
         return response.json()
 
+    def submit_discovery_urls(self, urls: list[str]) -> dict:
+        if not urls or len(urls) > 50:
+            raise ValueError("Discovery URL submissions must contain 1 to 50 URLs")
+        response = requests.post(
+            f"{self.base_url}/internal/discovery/urls/submit",
+            json={"urls": urls},
+            headers={"X-Processor-Key": self.api_key},
+            timeout=30,
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Worker discovery URL submission rejected ({response.status_code}): {response.text[:300]}")
+        return response.json()
+
+    def claim_discovery_url(self) -> dict | None:
+        response = requests.post(
+            f"{self.base_url}/internal/discovery/urls/claim",
+            json={},
+            headers={"X-Processor-Key": self.api_key},
+            timeout=20,
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Worker discovery URL claim rejected ({response.status_code}): {response.text[:300]}")
+        result = response.json()
+        return result.get("candidate")
+
+    def complete_discovery_url(self, candidate_id: int) -> None:
+        response = requests.post(
+            f"{self.base_url}/internal/discovery/urls/complete",
+            json={"candidate_id": candidate_id},
+            headers={"X-Processor-Key": self.api_key},
+            timeout=20,
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Worker discovery URL completion rejected ({response.status_code})")
+
+    def fail_discovery_url(self, candidate_id: int, error: str) -> None:
+        response = requests.post(
+            f"{self.base_url}/internal/discovery/urls/fail",
+            json={"candidate_id": candidate_id, "error": error[:300]},
+            headers={"X-Processor-Key": self.api_key},
+            timeout=20,
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Worker discovery URL failure update rejected ({response.status_code})")
+
     def submit_discovery(self, items: list[dict]) -> dict:
         if not items or len(items) > 50:
             raise ValueError("Discovery submissions must contain 1 to 50 candidates")

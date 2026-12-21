@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from datetime import date, datetime, timezone
 import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
@@ -17,8 +18,11 @@ from processor.source.pornhub import PornhubAdapter, SourceRejected
 from processor.source.discovery import (
     DEFAULT_DISCOVERY_URLS,
     DiscoveryConfig,
+    MAX_AGE_DAYS_DEFAULT,
+    MAX_HEIGHT,
+    MIN_HEIGHT,
+    MIN_VIEWS_DEFAULT,
     find_popular_recent,
-    find_popular_recent_from_urls,
 )
 from processor.transports.base import StoredMessage
 from processor.transports.mtproto import MtprotoTransport
@@ -172,6 +176,39 @@ def _format_selector() -> str:
     return "bestvideo[height<=720][height>=360]+bestaudio/best[height<=720][height>=360]"
 
 
+def _queued_candidate_skip_reason(metadata) -> str | None:
+    info = metadata.raw
+    availability = str(info.get("availability") or "public").lower()
+    if availability not in {"public", "free"} or any(
+        info.get(flag) is True for flag in ("is_private", "is_paid", "requires_subscription", "is_locked")
+    ):
+        return "not_public_free"
+    views = info.get("view_count")
+    if type(views) is not int or views < MIN_VIEWS_DEFAULT:
+        return "below_minimum_views"
+    raw_date = metadata.published_at
+    try:
+        published = (
+            datetime.strptime(raw_date, "%Y%m%d").date()
+            if raw_date and len(raw_date) == 8 and raw_date.isdigit()
+            else date.fromisoformat(raw_date[:10]) if raw_date else None
+        )
+    except ValueError:
+        published = None
+    if published is None:
+        return "missing_publish_date"
+    age_days = (datetime.now(timezone.utc).date() - published).days
+    if age_days < 0 or age_days > MAX_AGE_DAYS_DEFAULT:
+        return "outside_recency_window"
+    if not any(
+        isinstance(item, dict) and isinstance(item.get("height"), (int, float))
+        and MIN_HEIGHT <= int(item["height"]) <= MAX_HEIGHT
+        for item in (info.get("formats") or [])
+    ):
+        return "no_supported_quality"
+    return None
+
+
 def _valid_limits() -> tuple[int, int]:
     max_items = int(os.environ.get("MAX_ITEMS_PER_RUN", "10"))
     max_scan = int(os.environ.get("MAX_DISCOVERY_SCAN", "250"))
@@ -222,87 +259,6 @@ def _run_local_discovery(*, submit: bool) -> int:
     return 0
 
 
-def _run_browser_discovery(*, submit: bool) -> int:
-    from processor.source.browser_discovery import discover_with_chromium
-
-    allowlist = _creator_allowlist()
-    if not allowlist:
-        print("PH_AUTHORIZED_CREATOR_IDS must contain authorized Creator IDs", file=sys.stderr)
-        return 2
-    batch_size = int(os.environ.get("DISCOVERY_BATCH_SIZE", "50"))
-    _, max_scan = _valid_limits()
-    if not 1 <= batch_size <= 50 or batch_size > max_scan:
-        print("DISCOVERY_BATCH_SIZE must be between 1 and min(50, MAX_DISCOVERY_SCAN)", file=sys.stderr)
-        return 2
-
-    config = _discovery_config(batch_size=batch_size, max_scan=max_scan)
-    cookie_file = None
-    old_cookie_file = os.environ.get("PORN_COOKIES_FILE")
-    try:
-        urls, cookie_file = discover_with_chromium(
-            config,
-            age_wait_seconds=int(os.environ.get("CHROME_AGE_WAIT_SECONDS", "180")),
-        )
-        os.environ["PORN_COOKIES_FILE"] = str(cookie_file)
-        candidates = find_popular_recent_from_urls(
-            PornhubAdapter(), urls, config,
-            progress=lambda done, total: print(f"Checked {done}/{total} video URLs", flush=True),
-        )
-    except Exception as error:
-        print(f"browser_discovery_failed={type(error).__name__}: {error}", file=sys.stderr)
-        return 1
-    finally:
-        if old_cookie_file is None:
-            os.environ.pop("PORN_COOKIES_FILE", None)
-        else:
-            os.environ["PORN_COOKIES_FILE"] = old_cookie_file
-        if cookie_file:
-            cookie_file.unlink(missing_ok=True)
-
-    authorized = [item for item in candidates if _creator_allowed(item.creator_id, allowlist)]
-    skipped = len(candidates) - len(authorized)
-    for metadata in authorized:
-        print(json.dumps({
-            "id": metadata.external_id,
-            "creator_id": metadata.creator_id,
-            "url": metadata.canonical_url,
-            "views": metadata.raw.get("view_count"),
-            "published_at": metadata.published_at,
-        }, ensure_ascii=False))
-
-    if not submit:
-        print(json.dumps({
-            "ok": True,
-            "browser_urls": len(urls),
-            "eligible": len(candidates),
-            "authorized": len(authorized),
-            "skipped_not_allowlisted": skipped,
-        }))
-        return 0
-    if not authorized:
-        print(json.dumps({
-            "ok": True,
-            "browser_urls": len(urls),
-            "eligible": len(candidates),
-            "submitted": 0,
-            "skipped_not_allowlisted": skipped,
-        }))
-        return 0
-    try:
-        result = WorkerClient().submit_discovery([_metadata_payload(item) for item in authorized])
-    except Exception as error:
-        print(f"discovery_submit_failed={type(error).__name__}: {error}", file=sys.stderr)
-        return 1
-    print(json.dumps({
-        "ok": True,
-        "browser_urls": len(urls),
-        "eligible": len(candidates),
-        "skipped_not_allowlisted": skipped,
-        **result,
-    }))
-    return 0
-
-
 def _run_queued_processing() -> int:
     allowlist = _creator_allowlist()
     if not allowlist:
@@ -318,14 +274,47 @@ def _run_queued_processing() -> int:
     attempted = failures = skipped = 0
     for _ in range(max_items):
         try:
-            candidate = client.claim_candidate()
+            url_candidate = client.claim_discovery_url()
+            legacy_candidate = None if url_candidate else client.claim_candidate()
         except Exception as error:
             print(f"candidate_claim_failed={type(error).__name__}: {error}", file=sys.stderr)
             return 1
+        candidate = url_candidate or legacy_candidate
         if candidate is None:
             break
         candidate_id = int(candidate["id"])
         attempted += 1
+
+        if url_candidate:
+            try:
+                metadata = adapter.inspect(str(url_candidate["canonical_url"]))
+                if not _creator_allowed(metadata.creator_id, allowlist):
+                    client.complete_discovery_url(candidate_id)
+                    skipped += 1
+                    print(f"candidate_skipped={candidate_id}:creator_not_allowlisted", file=sys.stderr)
+                    continue
+                skip_reason = _queued_candidate_skip_reason(metadata)
+                if skip_reason:
+                    client.complete_discovery_url(candidate_id)
+                    skipped += 1
+                    print(f"candidate_skipped={candidate_id}:{skip_reason}", file=sys.stderr)
+                    continue
+                result = process_one(
+                    metadata.canonical_url, adapter=adapter, max_bytes=max_bytes,
+                    allowlist=allowlist, format_selector=_format_selector(), metadata=metadata,
+                )
+                if result.get("skipped") or result.get("duplicate"):
+                    skipped += 1
+                client.complete_discovery_url(candidate_id)
+            except Exception as error:
+                failures += 1
+                print(f"candidate_failed={candidate_id}:{type(error).__name__}: {error}", file=sys.stderr)
+                try:
+                    client.fail_discovery_url(candidate_id, f"{type(error).__name__}: {error}")
+                except Exception as state_error:
+                    print(f"candidate_state_update_warning={type(state_error).__name__}", file=sys.stderr)
+            continue
+
         try:
             creator_id = str(candidate["creator_id"])
             if not _creator_allowed(creator_id, allowlist):
@@ -367,7 +356,9 @@ def main() -> int:
     if mode == "run":
         return _run_queued_processing()
     if mode in {"discover-browser", "submit-browser-discovery"}:
-        return _run_browser_discovery(submit=mode == "submit-browser-discovery")
+        from processor.browser_cli import run_browser_discovery
+
+        return run_browser_discovery(submit=mode == "submit-browser-discovery")
     return _run_local_discovery(submit=mode == "submit-discovery")
 
 
