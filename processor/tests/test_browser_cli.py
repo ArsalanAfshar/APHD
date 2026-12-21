@@ -39,9 +39,36 @@ def test_browser_preview_only_discovers_urls_without_yt_dlp(monkeypatch, capsys)
     assert "yt-dlp" not in output
 
 
+def test_browser_submit_requires_worker_credentials_before_opening_browser(monkeypatch, capsys):
+    monkeypatch.delenv("WORKER_BASE_URL", raising=False)
+    monkeypatch.delenv("PROCESSOR_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "processor.source.browser_discovery.discover_with_chromium",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("browser should not launch")),
+    )
+    assert browser_cli.run_browser_discovery(submit=True) == 1
+    assert "WORKER_BASE_URL" in capsys.readouterr().err
+
+
+def test_browser_cli_defaults_to_a_200_url_batch(monkeypatch):
+    monkeypatch.delenv("DISCOVERY_BATCH_SIZE", raising=False)
+    received = {}
+
+    def fake_discover(config, **_kwargs):
+        received["config"] = config
+        return ["https://www.pornhub.com/view_video.php?viewkey=v1"]
+
+    monkeypatch.setattr("processor.source.browser_discovery.discover_with_chromium", fake_discover)
+    assert browser_cli.run_browser_discovery(submit=False) == 0
+    assert received["config"].max_results == 200
+    assert received["config"].max_scan == 200
+
+
 def test_browser_submit_sends_only_urls_to_worker(monkeypatch, capsys):
     urls = ["https://www.pornhub.com/view_video.php?viewkey=v1"]
     monkeypatch.setenv("DISCOVERY_BATCH_SIZE", "50")
+    monkeypatch.setenv("WORKER_BASE_URL", "https://worker.example")
+    monkeypatch.setenv("PROCESSOR_API_KEY", "test-key")
     monkeypatch.setattr("processor.source.browser_discovery.discover_with_chromium", lambda *_args, **_kwargs: urls)
 
     class FakeWorkerClient:

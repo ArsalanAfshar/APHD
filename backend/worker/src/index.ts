@@ -128,6 +128,40 @@ function parseBoolean(value: string): boolean | null {
   return null;
 }
 
+function adminBackKeyboard() {
+  return { inline_keyboard: [[{ text: '↩️ بازگشت به پنل', callback_data: 'adm:home' }]] };
+}
+
+function adminHomeKeyboard() {
+  return { inline_keyboard: [
+    [{ text: '📊 وضعیت سامانه', callback_data: 'adm:status' }, { text: '⏳ تأیید رسانه‌ها', callback_data: 'adm:pending' }],
+    [{ text: '📣 کانال‌های اسپانسری', callback_data: 'adm:sponsors' }],
+    [{ text: '🕒 زمان‌بندی انتشار', callback_data: 'adm:schedule' }, { text: '⚙️ تنظیمات', callback_data: 'adm:settings' }],
+    [{ text: '📨 راهنمای پیام همگانی', callback_data: 'adm:broadcast' }],
+    [{ text: '⏸ توقف انتشار', callback_data: 'adm:pause' }, { text: '▶️ ادامه انتشار', callback_data: 'adm:resume' }],
+  ] };
+}
+
+async function showAdminHome(env: Env, chatId: number) {
+  await sendText(env, chatId, '<b>پنل مدیریت</b>\nیک بخش را انتخاب کنید:', { parse_mode: 'HTML', reply_markup: adminHomeKeyboard() });
+}
+
+function htmlEscape(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;');
+}
+
+async function showPendingApprovals(env: Env, chatId: number) {
+  const pending = await env.DB.prepare(`SELECT id, title FROM media WHERE status='approved' ORDER BY created_at LIMIT 10`).all<{ id: number; title: string }>();
+  const items = pending.results ?? [];
+  const lines = items.length ? items.map((item) => `• <b>${item.id}</b> — ${htmlEscape(item.title.slice(0, 90))}`).join('\n') : 'رسانه‌ای در انتظار تأیید نیست.';
+  const rows: Array<Array<Record<string, string>>> = items.map((item) => [
+    { text: `✅ تأیید ${item.id}`, callback_data: `adm:approve:${item.id}` },
+    { text: `❌ رد ${item.id}`, callback_data: `adm:reject:${item.id}` },
+  ]);
+  rows.push([{ text: '↩️ بازگشت به پنل', callback_data: 'adm:home' }]);
+  await sendText(env, chatId, `<b>رسانه‌های منتظر تأیید</b>\n${lines}`, { parse_mode: 'HTML', reply_markup: { inline_keyboard: rows } });
+}
+
 async function showSponsorChannels(env: Env, chatId: number) {
   await closeCompletedSponsors(env);
   const rows = await env.DB.prepare(`SELECT c.id, c.title, c.join_url, c.target_members, c.expires_at,
@@ -137,12 +171,15 @@ async function showSponsorChannels(env: Env, chatId: number) {
     }>();
   const active = rows.results ?? [];
   const text = active.length ? active.map((channel) => {
-    const goal = channel.target_members !== null ? `تأییدعضویت ${channel.verified_members}/${channel.target_members}` : `پایان ${new Intl.DateTimeFormat('fa-IR', { timeZone: 'Asia/Tehran', dateStyle: 'short', timeStyle: 'short' }).format(new Date(`${channel.expires_at?.replace(' ', 'T')}Z`))} تهران`;
-    return `#${channel.id} ${channel.title} — ${goal}`;
-  }).join('\n') : 'در حال حاضر اسپانسری فعال نیست.';
-  const keyboard: Array<Array<Record<string, string>>> = active.map((channel) => [{ text: `حذف ${channel.title.slice(0, 24)}`, callback_data: `sp:rm:${channel.id}` }]);
-  keyboard.push([{ text: 'افزودن کانال اسپانسری', callback_data: 'sp:add' }]);
-  await sendText(env, chatId, `مدیریت عضویت اجباری/اسپانسری\n${text}`, { reply_markup: { inline_keyboard: keyboard } });
+    const goal = channel.target_members !== null
+      ? `عضو تأییدشده: <b>${channel.verified_members} / ${channel.target_members}</b>`
+      : `پایان: <b>${new Intl.DateTimeFormat('fa-IR', { timeZone: 'Asia/Tehran', dateStyle: 'short', timeStyle: 'short' }).format(new Date(`${channel.expires_at?.replace(' ', 'T')}Z`))} تهران</b>`;
+    return `• <b>#${channel.id} ${htmlEscape(channel.title)}</b>\n  ${goal}`;
+  }).join('\n') : 'در حال حاضر کمپین فعالی ندارید.';
+  const keyboard: Array<Array<Record<string, string>>> = active.map((channel) => [{ text: `🗑 حذف ${channel.title.slice(0, 24)}`, callback_data: `sp:rm:${channel.id}` }]);
+  keyboard.push([{ text: '➕ افزودن کانال اسپانسری', callback_data: 'sp:add' }]);
+  keyboard.push([{ text: '↩️ بازگشت به پنل', callback_data: 'adm:home' }]);
+  await sendText(env, chatId, `<b>مدیریت کانال‌های اسپانسری</b>\n${text}`, { parse_mode: 'HTML', reply_markup: { inline_keyboard: keyboard } });
 }
 
 async function beginSponsorWizard(env: Env, userId: number, chatId: number) {
@@ -247,7 +284,7 @@ async function handleAdmin(env: Env, user: TgUser, chatId: number, text: string)
     if (await handleSponsorWizardText(env, user, chatId, text)) return;
   }
   if (command === '/admin' || command === '/start') {
-    await respondTelegram(env, chatId, 'پنل مدیریت\n/status وضعیت\n/pause توقف انتشار\n/resume ادامه انتشار\n/approve ID تأیید و زمان‌بندی انتشار\n/reject ID رد رسانه\n/set کلید مقدار (publish_times: زمان‌های تهران)\n/broadcast متن پیام به کاربران\n/sponsors مدیریت کانال‌های اسپانسری\n/sponsor_add افزودن کانال به‌صورت مرحله‌ای\n/authorize CREATOR_ID مبنای_مجوز یا /authorize * برای مجوز فراگیر\n/retry_job ID تلاش دوبارهٔ job متوقف‌شده');
+    await showAdminHome(env, chatId);
     return;
   }
   if (command === '/pause' || command === '/resume') {
@@ -255,7 +292,7 @@ async function handleAdmin(env: Env, user: TgUser, chatId: number, text: string)
     await env.DB.prepare("INSERT INTO system_settings (key, value_json, updated_by) VALUES ('publishing_paused', ?, ?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_by=excluded.updated_by, updated_at=CURRENT_TIMESTAMP")
       .bind(JSON.stringify(paused), user.id).run();
     await audit(env, paused ? 'publishing_paused' : 'publishing_resumed', user.id);
-    await respondTelegram(env, chatId, paused ? 'انتشار متوقف شد.' : 'انتشار ادامه یافت.');
+    await sendText(env, chatId, paused ? 'انتشار متوقف شد.' : 'انتشار ادامه یافت.', { reply_markup: adminBackKeyboard() });
     return;
   }
   if (command === '/sponsors') {
@@ -275,6 +312,22 @@ async function handleAdmin(env: Env, user: TgUser, chatId: number, text: string)
     await showSponsorChannels(env, chatId);
     return;
   }
+  if (command === '/pending') {
+    await showPendingApprovals(env, chatId);
+    return;
+  }
+  if (command === '/schedule_help') {
+    await sendText(env, chatId, '<b>زمان‌بندی انتشار</b>\nبرای تنظیم حداکثر پنج زمان در روز به وقت تهران، این نمونه را بفرستید:\n<code>/set publish_times 12:00,15:00,18:00,21:00,00:00</code>\nتأیید رسانه با <code>/approve ID</code> فقط زمان انتشار را رزرو می‌کند.', { parse_mode: 'HTML', reply_markup: adminBackKeyboard() });
+    return;
+  }
+  if (command === '/settings_help') {
+    await sendText(env, chatId, '<b>راهنمای تنظیمات</b>\nتنظیمات پشتیبانی‌شده با <code>/set key value</code> تغییر می‌کنند.\nزمان‌بندی: <code>publish_times</code>\nمدت حذف پیام: <code>deletion_seconds</code>\nحد درخواست: <code>max_requests_per_hour</code>\nبرای دیدن فهرست کامل: /set', { parse_mode: 'HTML', reply_markup: adminBackKeyboard() });
+    return;
+  }
+  if (command === '/broadcast_help') {
+    await sendText(env, chatId, '<b>پیام همگانی</b>\nبرای ارسال پیام به کاربران ثبت‌شده:\n<code>/broadcast متن پیام</code>\nقبل از ارسال، متن را بررسی کنید؛ این فرمان برای همهٔ کاربران واجد شرایط صف می‌سازد.', { parse_mode: 'HTML', reply_markup: adminBackKeyboard() });
+    return;
+  }
   if (command === '/status') {
     const counts = await env.DB.prepare("SELECT status, COUNT(*) AS count FROM media GROUP BY status").all<{ status: string; count: number }>();
     const deliveries = await env.DB.prepare("SELECT status, COUNT(*) AS count FROM delivery_requests GROUP BY status").all<{ status: string; count: number }>();
@@ -284,8 +337,8 @@ async function handleAdmin(env: Env, user: TgUser, chatId: number, text: string)
       (SELECT COUNT(*) FROM media WHERE status IN ('ready','approved')) AS ready,
       (SELECT COUNT(*) FROM media WHERE status='published') AS archived,
       (SELECT COUNT(*) FROM publications WHERE status='pending' AND scheduled_at IS NOT NULL) AS scheduled`).first<{ ready: number; archived: number; scheduled: number }>();
-    const format = (items: { results?: { status: string; count: number }[] }) => (items.results ?? []).map((x) => `${x.status}: ${x.count}`).join(', ') || '—';
-    await respondTelegram(env, chatId, `رسانه‌ها: ${format(counts)}\nتحویل‌ها: ${format(deliveries)}\nحذف‌ها: ${format(deletions)}\nURLها (واجدشرایط/ردشده/تکراری/صف): ${format(candidates)}\nموجودی آماده: ${inventory?.ready ?? 0}، آرشیو: ${inventory?.archived ?? 0}، زمان‌بندی‌شده: ${inventory?.scheduled ?? 0}`);
+    const format = (items: { results?: { status: string; count: number }[] }) => (items.results ?? []).map((x) => `• <code>${x.status}</code>: <b>${x.count}</b>`).join('\n') || '• —';
+    await sendText(env, chatId, `<b>گزارش سامانه</b>\n\n<b>رسانه‌ها</b>\n${format(counts)}\n\n<b>تحویل‌ها</b>\n${format(deliveries)}\n\n<b>حذف‌ها</b>\n${format(deletions)}\n\n<b>URLها</b>\n${format(candidates)}\n\n<b>موجودی</b>\n• آماده: <b>${inventory?.ready ?? 0}</b>\n• آرشیو: <b>${inventory?.archived ?? 0}</b>\n• زمان‌بندی‌شده: <b>${inventory?.scheduled ?? 0}</b>`, { parse_mode: 'HTML', reply_markup: adminBackKeyboard() });
     return;
   }
   if (command === '/set') {
@@ -400,7 +453,7 @@ async function handleStart(env: Env, update: TgUpdate, message: TgMessage) {
   if (!user) return;
   const text = message.text ?? '';
   const { command, args } = parseCommand(text);
-  if (String(user.id) === env.TELEGRAM_ADMIN_ID && (!text.trim().startsWith('/') || command === '/cancel' || command === '/admin' || command === '/pause' || command === '/resume' || command === '/status' || command === '/set' || command === '/authorize' || command === '/disable_creator' || command === '/approve' || command === '/reject' || command === '/retry_job' || command === '/broadcast' || command === '/sponsors' || command === '/sponsor_add' || command === '/sponsor_remove')) {
+  if (String(user.id) === env.TELEGRAM_ADMIN_ID && (!text.trim().startsWith('/') || command === '/cancel' || command === '/admin' || command === '/pause' || command === '/resume' || command === '/status' || command === '/set' || command === '/authorize' || command === '/disable_creator' || command === '/approve' || command === '/reject' || command === '/retry_job' || command === '/broadcast' || command === '/sponsors' || command === '/sponsor_add' || command === '/sponsor_remove' || command === '/pending' || command === '/schedule_help' || command === '/settings_help' || command === '/broadcast_help')) {
     await handleAdmin(env, user, message.chat.id, text);
     return;
   }
@@ -493,6 +546,48 @@ async function queueRetryDelivery(env: Env, userId: number, priorId: number, uni
 async function handleTelegramCallback(env: Env, callback: TgCallbackQuery) {
   const chatId = callback.message?.chat.id ?? callback.from.id;
   const data = callback.data ?? '';
+  if (data.startsWith('adm:')) {
+    if (String(callback.from.id) !== env.TELEGRAM_ADMIN_ID) {
+      await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: 'دسترسی مدیریتی ندارید.', show_alert: true });
+      return;
+    }
+    const action = data.slice(4);
+    if (action === 'home') {
+      await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: 'پنل مدیریت' });
+      await showAdminHome(env, chatId);
+      return;
+    }
+    if (action === 'pending') {
+      await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id });
+      await showPendingApprovals(env, chatId);
+      return;
+    }
+    if (action === 'sponsors') {
+      await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id });
+      await showSponsorChannels(env, chatId);
+      return;
+    }
+    const helpCommands: Record<string, string> = { schedule: '/schedule_help', settings: '/settings_help', broadcast: '/broadcast_help' };
+    if (helpCommands[action]) {
+      await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id });
+      await handleAdmin(env, callback.from, chatId, helpCommands[action]);
+      return;
+    }
+    const mediaAction = /^(approve|reject):(\d+)$/.exec(action);
+    if (mediaAction) {
+      await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: mediaAction[1] === 'approve' ? 'تأیید و زمان‌بندی می‌شود.' : 'رسانه رد می‌شود.' });
+      await handleAdmin(env, callback.from, chatId, `/${mediaAction[1]} ${mediaAction[2]}`);
+      return;
+    }
+    const commands: Record<string, string> = { status: '/status', pause: '/pause', resume: '/resume' };
+    if (commands[action]) {
+      await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id });
+      await handleAdmin(env, callback.from, chatId, commands[action]);
+      return;
+    }
+    await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: 'دکمه نامعتبر است.', show_alert: true });
+    return;
+  }
   if (data.startsWith('sp:')) {
     if (String(callback.from.id) !== env.TELEGRAM_ADMIN_ID) {
       await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: 'دسترسی مدیریتی ندارید.', show_alert: true });
