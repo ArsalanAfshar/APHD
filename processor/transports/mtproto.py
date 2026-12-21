@@ -4,10 +4,66 @@ import asyncio
 import os
 from pathlib import Path
 
-from telethon import TelegramClient, functions, types, utils
+from telethon import TelegramClient, functions, helpers, types, utils
 from telethon.sessions import StringSession
 
 from processor.transports.base import StoredMessage
+
+
+TELEGRAM_UPLOAD_PART_BYTES = 512 * 1024
+TELEGRAM_UPLOAD_PARALLELISM_DEFAULT = 4
+TELEGRAM_UPLOAD_PARALLELISM_MAX = 8
+
+
+def _upload_parallelism() -> int:
+    try:
+        configured = int(os.environ.get("TELEGRAM_UPLOAD_PARTS_IN_FLIGHT", str(TELEGRAM_UPLOAD_PARALLELISM_DEFAULT)))
+    except ValueError:
+        configured = TELEGRAM_UPLOAD_PARALLELISM_DEFAULT
+    return max(1, min(configured, TELEGRAM_UPLOAD_PARALLELISM_MAX))
+
+
+async def _upload_file_parallel(client, path: Path, progress_callback=None):
+    """Upload large files in bounded concurrent MTProto parts; preserve Telethon for small files."""
+    file_size = path.stat().st_size
+    if file_size <= 10 * 1024 * 1024:
+        return await client.upload_file(
+            str(path), file_size=file_size, progress_callback=progress_callback,
+        )
+
+    part_size = TELEGRAM_UPLOAD_PART_BYTES
+    part_count = (file_size + part_size - 1) // part_size
+    concurrency = _upload_parallelism()
+    file_id = helpers.generate_random_long()
+    sent = 0
+    print(
+        f"stage=telegram_upload_parts count={part_count} part_bytes={part_size} in_flight={concurrency}",
+        flush=True,
+    )
+
+    async def send_part(index: int, payload: bytes) -> None:
+        accepted = await client(functions.upload.SaveBigFilePartRequest(
+            file_id, index, part_count, payload,
+        ))
+        if not accepted:
+            raise RuntimeError(f"Telegram rejected upload part {index}")
+
+    with path.open("rb") as source:
+        next_index = 0
+        while next_index < part_count:
+            batch: list[tuple[int, bytes]] = []
+            for _ in range(min(concurrency, part_count - next_index)):
+                payload = source.read(part_size)
+                if not payload:
+                    raise RuntimeError(f"Unexpected EOF while reading upload part {next_index}")
+                batch.append((next_index, payload))
+                next_index += 1
+            await asyncio.gather(*(send_part(index, payload) for index, payload in batch))
+            sent += sum(len(payload) for _, payload in batch)
+            if progress_callback:
+                progress_callback(min(sent, file_size), file_size)
+
+    return types.InputFileBig(file_id, part_count, path.name)
 
 
 class MtprotoTransport:
@@ -41,9 +97,7 @@ class MtprotoTransport:
                 print(f"stage=telegram_upload_started bytes={path.stat().st_size}", flush=True)
 
                 async def upload_as_spoiler_video():
-                    uploaded_file = await client.upload_file(
-                        str(path), file_size=path.stat().st_size, progress_callback=report_progress,
-                    )
+                    uploaded_file = await _upload_file_parallel(client, path, progress_callback=report_progress)
                     attributes, mime_type = utils.get_attributes(str(path), supports_streaming=True)
                     attributes = [item for item in attributes if not isinstance(item, types.DocumentAttributeVideo)]
                     attributes.append(types.DocumentAttributeVideo(
