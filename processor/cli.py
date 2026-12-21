@@ -244,7 +244,10 @@ def _run_browser_discovery(*, submit: bool) -> int:
             age_wait_seconds=int(os.environ.get("CHROME_AGE_WAIT_SECONDS", "180")),
         )
         os.environ["PORN_COOKIES_FILE"] = str(cookie_file)
-        candidates = find_popular_recent_from_urls(PornhubAdapter(), urls, config)
+        candidates = find_popular_recent_from_urls(
+            PornhubAdapter(), urls, config,
+            progress=lambda done, total: print(f"Checked {done}/{total} video URLs", flush=True),
+        )
     except Exception as error:
         print(f"browser_discovery_failed={type(error).__name__}: {error}", file=sys.stderr)
         return 1

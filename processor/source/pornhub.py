@@ -5,8 +5,11 @@ from typing import Any
 from urllib.parse import urlparse
 
 import yt_dlp
+from yt_dlp.networking.impersonate import ImpersonateTarget
 
 from processor.source.cookies import cookiefile_from_env
+
+CHROME_IMPERSONATION = ImpersonateTarget(client="chrome")
 
 
 class SourceRejected(ValueError):
@@ -51,6 +54,8 @@ class PornhubAdapter:
             "socket_timeout": timeout,
             "retries": 2,
             "fragment_retries": 2,
+            # Use curl-cffi's Chrome TLS/client fingerprint for Pornhub's requests.
+            "impersonate": CHROME_IMPERSONATION,
             "ignoreerrors": False,
             "cookiefile": cookiefile_from_env(),
             "cookiesfrombrowser": None,

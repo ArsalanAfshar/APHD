@@ -5,7 +5,13 @@ from datetime import datetime, timezone
 
 import pytest
 
-from processor.source.discovery import DiscoveryConfig, _listing_entries, discover_video_urls, find_popular_recent
+from processor.source.discovery import (
+    DiscoveryConfig,
+    _listing_entries,
+    discover_video_urls,
+    find_popular_recent,
+    find_popular_recent_from_urls,
+)
 from processor.source.pornhub import MediaMetadata, SourceRejected
 
 
@@ -59,6 +65,7 @@ def test_listing_uses_optional_cookie_file(monkeypatch, tmp_path):
     )
     assert seen["cookiefile"] == str(cookie_file)
     assert seen["cookiesfrombrowser"] is None
+    assert str(seen["impersonate"]) == "chrome"
 
 
 def test_discovery_rejects_non_pornhub_listing():
@@ -103,6 +110,25 @@ def test_discovery_batch_allows_50_and_rejects_more():
     DiscoveryConfig(max_results=50, max_scan=50).validate()
     with pytest.raises(ValueError):
         DiscoveryConfig(max_results=51, max_scan=100).validate()
+
+
+def test_repeated_connection_closures_stop_before_scanning_every_candidate():
+    class FailingAdapter:
+        calls = 0
+
+        def inspect(self, _url):
+            self.calls += 1
+            raise RuntimeError("curl: (56) Connection closed abruptly")
+
+    adapter = FailingAdapter()
+    config = DiscoveryConfig(max_results=3, max_scan=10, discovery_urls=("https://www.pornhub.com/video?o=mr",))
+    with pytest.raises(SourceRejected, match="Stopped after 3 consecutive connection failures"):
+        find_popular_recent_from_urls(
+            adapter,
+            [f"https://www.pornhub.com/view_video.php?viewkey=v{i}" for i in range(10)],
+            config,
+        )
+    assert adapter.calls == 3
 
 
 def test_minimum_views_and_recency_bounds_cannot_be_weakened():
