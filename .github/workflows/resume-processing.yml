@@ -26,7 +26,7 @@ jobs:
       STORAGE_CHANNEL_ID: ${{ vars.STORAGE_CHANNEL_ID }}
       PH_AUTHORIZED_CREATOR_IDS: ${{ vars.PH_AUTHORIZED_CREATOR_IDS }}
       MAX_MEDIA_BYTES: ${{ vars.MAX_MEDIA_BYTES || '1073741824' }}
-      MAX_ITEMS_PER_RUN: ${{ vars.MAX_ITEMS_PER_RUN || '10' }}
+      MAX_ITEMS_PER_RUN: ${{ vars.MAX_ITEMS_PER_RUN || '20' }}
       UPLOAD_TRANSPORT: mtproto
       MEDIA_CATEGORY: ${{ vars.MEDIA_CATEGORY || 'general' }}
       TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}

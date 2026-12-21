@@ -5,7 +5,8 @@ import { sendText, TelegramError, telegramCall } from './telegram';
 interface TgUser { id: number; username?: string; first_name?: string; last_name?: string }
 interface TgChat { id: number }
 interface TgMessage { from?: TgUser; chat: TgChat; text?: string }
-interface TgUpdate { update_id: number; message?: TgMessage }
+interface TgCallbackQuery { id: string; from: TgUser; data?: string; message?: TgMessage }
+interface TgUpdate { update_id: number; message?: TgMessage; callback_query?: TgCallbackQuery }
 interface QueueMsg<T> { body: T; ack(): void; retry(options?: { delaySeconds?: number }): void }
 interface QueueBatch<T> { queue: string; messages: QueueMsg<T>[] }
 interface ScheduledController { scheduledTime: number; cron: string }
@@ -15,7 +16,7 @@ const MAX_TOKEN_LENGTH = 64;
 const SETTING_KEYS = new Set([
   'system_enabled', 'manual_approval', 'publishing_paused', 'preview_enabled', 'private_delivery_enabled',
   'deletion_seconds', 'token_ttl_seconds', 'max_requests_per_hour', 'reusable_tokens',
-  'allow_repeat_media', 'max_media_bytes',
+  'allow_repeat_media', 'max_media_bytes', 'publish_times',
 ]);
 
 function json(data: unknown, status = 200): Response {
@@ -27,12 +28,95 @@ async function setting<T>(env: Env, key: string, fallback: T): Promise<T> {
   if (!row) return fallback;
   try { return JSON.parse(row.value_json) as T; } catch { return fallback; }
 }
+function tehranWallTimeToUtc(year: number, month: number, day: number, hour: number, minute: number): Date {
+  const target = Date.UTC(year, month - 1, day, hour, minute);
+  const guess = new Date(target);
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tehran', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(guess);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  const displayed = Date.UTC(Number(values.year), Number(values.month) - 1, Number(values.day), Number(values.hour), Number(values.minute));
+  return new Date(target - (displayed - guess.getTime()) + (guess.getSeconds() * 1000));
+}
+
+async function reservePublicationSlot(env: Env, mediaId: number, caption: string) {
+  const existing = await env.DB.prepare('SELECT id, scheduled_at FROM publications WHERE media_id=? AND status IN (\'pending\', \'failed\') ORDER BY id DESC LIMIT 1').bind(mediaId).first<{ id: number; scheduled_at: string | null }>();
+  if (!existing) return;
+  if (existing.scheduled_at) return;
+  const configured = await setting<string[]>(env, 'publish_times', ['12:00', '15:00', '18:00', '21:00', '00:00']);
+  const times = configured.filter((value) => /^([01]\d|2[0-3]):[0-5]\d$/.test(value)).slice(0, 5);
+  if (!times.length) throw new Error('publish_times setting has no valid Tehran slots');
+  const occupied = await env.DB.prepare("SELECT scheduled_at FROM publications WHERE scheduled_at IS NOT NULL AND status='pending'").all<{ scheduled_at: string }>();
+  const taken = new Set((occupied.results ?? []).map((row) => row.scheduled_at));
+  const localDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tehran', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+  const d = Object.fromEntries(localDate.map((part) => [part.type, part.value]));
+  const start = Date.UTC(Number(d.year), Number(d.month) - 1, Number(d.day));
+  const candidates: Date[] = [];
+  for (let offset = 0; offset < 14; offset++) {
+    const day = new Date(start + offset * 86400000);
+    for (const time of times) {
+      const [hour, minute] = time.split(':').map(Number);
+      const slot = tehranWallTimeToUtc(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate(), hour, minute);
+      if (slot.getTime() > Date.now()) candidates.push(slot);
+    }
+  }
+  candidates.sort((a, b) => a.getTime() - b.getTime());
+  for (const slot of candidates) {
+    const sqlTime = slot.toISOString().replace('T', ' ').slice(0, 19);
+    if (taken.has(sqlTime)) continue;
+    try {
+      const result = await env.DB.prepare('UPDATE publications SET scheduled_at=?, caption=? WHERE id=? AND scheduled_at IS NULL')
+        .bind(sqlTime, caption, existing.id).run();
+      if ((result.meta.changes ?? 0) === 1) return;
+    } catch { /* another concurrent reservation took this slot */ }
+  }
+  throw new Error('no free publication slot found in the next 14 days');
+}
+
 async function audit(env: Env, event: string, actor: number | null, subjectType?: string, subjectId?: string, details: Record<string, unknown> = {}) {
   await env.DB.prepare('INSERT INTO audit_logs (actor_telegram_user_id, event_type, subject_type, subject_id, details_json) VALUES (?, ?, ?, ?, ?)')
     .bind(actor, event, subjectType ?? null, subjectId ?? null, JSON.stringify(details)).run();
 }
 async function respondTelegram(env: Env, chatId: number, text: string) {
   try { await sendText(env, chatId, text); } catch (error) { console.error('telegram_reply_failed', error instanceof Error ? error.message : 'unknown'); }
+}
+
+interface SponsorChannel {
+  id: number; telegram_chat_id: string; title: string; join_url: string;
+  target_members: number | null; expires_at: string | null;
+}
+
+async function closeCompletedSponsors(env: Env) {
+  await env.DB.batch([
+    env.DB.prepare("UPDATE sponsored_channels SET status='completed', end_reason='time_elapsed', ended_at=CURRENT_TIMESTAMP WHERE status='active' AND expires_at IS NOT NULL AND expires_at<=CURRENT_TIMESTAMP"),
+    env.DB.prepare(`UPDATE sponsored_channels SET status='completed', end_reason='member_target', ended_at=CURRENT_TIMESTAMP
+      WHERE status='active' AND target_members IS NOT NULL AND
+        (SELECT COUNT(*) FROM sponsored_channel_members sm WHERE sm.sponsored_channel_id=sponsored_channels.id)>=target_members`),
+  ]);
+}
+
+async function activeSponsorChannels(env: Env): Promise<SponsorChannel[]> {
+  await closeCompletedSponsors(env);
+  const rows = await env.DB.prepare(`SELECT id, telegram_chat_id, title, join_url, target_members, expires_at
+    FROM sponsored_channels WHERE status='active' ORDER BY id`).all<SponsorChannel>();
+  return rows.results ?? [];
+}
+
+async function missingMemberships(env: Env, userId: number): Promise<SponsorChannel[]> {
+  const missing: SponsorChannel[] = [];
+  for (const channel of await activeSponsorChannels(env)) {
+    try {
+      const member = await telegramCall<{ status?: string; is_member?: boolean }>(env, 'getChatMember', { chat_id: channel.telegram_chat_id, user_id: userId });
+      if (!['creator', 'administrator', 'member'].includes(member.status ?? '') && !(member.status === 'restricted' && member.is_member)) missing.push(channel);
+    } catch { missing.push(channel); }
+  }
+  return missing;
+}
+
+async function recordSponsorVerifications(env: Env, userId: number) {
+  for (const channel of await activeSponsorChannels(env)) {
+    await env.DB.prepare('INSERT OR IGNORE INTO sponsored_channel_members (sponsored_channel_id, telegram_user_id) VALUES (?, ?)')
+      .bind(channel.id, userId).run();
+  }
+  await closeCompletedSponsors(env);
 }
 function parseCommand(text: string): { command: string; args: string[] } {
   const parts = text.trim().split(/\s+/);
@@ -44,6 +128,113 @@ function parseBoolean(value: string): boolean | null {
   return null;
 }
 
+async function showSponsorChannels(env: Env, chatId: number) {
+  await closeCompletedSponsors(env);
+  const rows = await env.DB.prepare(`SELECT c.id, c.title, c.join_url, c.target_members, c.expires_at,
+      (SELECT COUNT(*) FROM sponsored_channel_members m WHERE m.sponsored_channel_id=c.id) AS verified_members
+    FROM sponsored_channels c WHERE c.status='active' ORDER BY c.id`).all<{
+      id: number; title: string; join_url: string; target_members: number | null; expires_at: string | null; verified_members: number;
+    }>();
+  const active = rows.results ?? [];
+  const text = active.length ? active.map((channel) => {
+    const goal = channel.target_members !== null ? `تأییدعضویت ${channel.verified_members}/${channel.target_members}` : `پایان ${new Intl.DateTimeFormat('fa-IR', { timeZone: 'Asia/Tehran', dateStyle: 'short', timeStyle: 'short' }).format(new Date(`${channel.expires_at?.replace(' ', 'T')}Z`))} تهران`;
+    return `#${channel.id} ${channel.title} — ${goal}`;
+  }).join('\n') : 'در حال حاضر اسپانسری فعال نیست.';
+  const keyboard: Array<Array<Record<string, string>>> = active.map((channel) => [{ text: `حذف ${channel.title.slice(0, 24)}`, callback_data: `sp:rm:${channel.id}` }]);
+  keyboard.push([{ text: 'افزودن کانال اسپانسری', callback_data: 'sp:add' }]);
+  await sendText(env, chatId, `مدیریت عضویت اجباری/اسپانسری\n${text}`, { reply_markup: { inline_keyboard: keyboard } });
+}
+
+async function beginSponsorWizard(env: Env, userId: number, chatId: number) {
+  await env.DB.prepare(`INSERT INTO sponsor_wizards (telegram_user_id, step) VALUES (?, 'channel')
+    ON CONFLICT(telegram_user_id) DO UPDATE SET step='channel', telegram_chat_id=NULL, title=NULL, join_url=NULL, mode=NULL, updated_at=CURRENT_TIMESTAMP`).bind(userId).run();
+  await sendText(env, chatId, 'افزودن کانال اسپانسری: شناسه یا نام عمومی کانال را بفرستید (مثال: @mychannel یا -1001234567890). برای بررسی عضویت، ربات باید در کانال مدیر باشد. /cancel برای لغو.');
+}
+
+async function handleSponsorWizardText(env: Env, user: TgUser, chatId: number, text: string): Promise<boolean> {
+  const wizard = await env.DB.prepare('SELECT step, telegram_chat_id, title, join_url, mode FROM sponsor_wizards WHERE telegram_user_id=?')
+    .bind(user.id).first<{ step: string; telegram_chat_id: string | null; title: string | null; join_url: string | null; mode: string | null }>();
+  if (!wizard) return false;
+  const value = text.trim();
+  if (value.toLowerCase() === '/cancel') {
+    await env.DB.prepare('DELETE FROM sponsor_wizards WHERE telegram_user_id=?').bind(user.id).run();
+    await respondTelegram(env, chatId, 'افزودن اسپانسر لغو شد.');
+    return true;
+  }
+  if (wizard.step === 'channel') {
+    if (!/^(@?[A-Za-z0-9_]{5,}|-100\d{5,})$/.test(value)) {
+      await respondTelegram(env, chatId, 'شناسه معتبر نیست؛ @username یا شناسه عددی -100… بفرستید.');
+      return true;
+    }
+    try {
+      const channel = await telegramCall<{ id: number; title?: string; username?: string; type?: string }>(env, 'getChat', { chat_id: value });
+      if (channel.type && channel.type !== 'channel') {
+        await respondTelegram(env, chatId, 'این شناسه به کانال تلگرامی اشاره نمی‌کند؛ یک channel عمومی یا خصوصی بفرستید.');
+        return true;
+      }
+      const bot = await telegramCall<{ id: number }>(env, 'getMe', {});
+      const botMembership = await telegramCall<{ status?: string }>(env, 'getChatMember', { chat_id: channel.id, user_id: bot.id });
+      if (!['administrator', 'creator'].includes(botMembership.status ?? '')) {
+        await respondTelegram(env, chatId, 'ربات هنوز مدیر این کانال نیست؛ ابتدا دسترسی مدیر بدهید و شناسه را دوباره بفرستید.');
+        return true;
+      }
+      await env.DB.prepare(`UPDATE sponsor_wizards SET step='join_url', telegram_chat_id=?, title=?, updated_at=CURRENT_TIMESTAMP WHERE telegram_user_id=?`)
+        .bind(String(channel.id), channel.title ?? channel.username ?? value, user.id).run();
+      await respondTelegram(env, chatId, 'لینک عضویت کانال را بفرستید (عمومی یا دعوت خصوصی؛ نمونه https://t.me/+…).');
+    } catch {
+      await respondTelegram(env, chatId, 'کانال پیدا نشد یا ربات دسترسی بررسی ندارد. شناسه را بررسی کنید و مطمئن شوید ربات مدیر کانال است.');
+    }
+    return true;
+  }
+  if (wizard.step === 'join_url') {
+    let parsed: URL;
+    try { parsed = new URL(value); } catch { await respondTelegram(env, chatId, 'لینک معتبر t.me را بفرستید.'); return true; }
+    if (parsed.protocol !== 'https:' || !['t.me', 'www.t.me', 'telegram.me'].includes(parsed.hostname) || parsed.pathname === '/') {
+      await respondTelegram(env, chatId, 'لینک باید از نوع https://t.me/... باشد.');
+      return true;
+    }
+    await env.DB.prepare(`UPDATE sponsor_wizards SET step='mode', join_url=?, updated_at=CURRENT_TIMESTAMP WHERE telegram_user_id=?`).bind(parsed.href, user.id).run();
+    await sendText(env, chatId, 'شرط پایان اسپانسر را انتخاب کنید:', { reply_markup: { inline_keyboard: [[
+      { text: 'پس از مدت مشخص', callback_data: 'sp:mode:hours' },
+      { text: 'پس از جذب تعداد عضو', callback_data: 'sp:mode:members' },
+    ]] } });
+    return true;
+  }
+  if (wizard.step === 'mode') {
+    const mode = ['hours', 'ساعت', 'زمان'].includes(value.toLowerCase()) ? 'hours' : (['members', 'member', 'عضو', 'اعضا'].includes(value.toLowerCase()) ? 'members' : null);
+    if (!mode) { await respondTelegram(env, chatId, 'از دکمه‌ها انتخاب کنید: مدت‌زمان یا تعداد عضو.'); return true; }
+    await env.DB.prepare('UPDATE sponsor_wizards SET step=\'value\', mode=?, updated_at=CURRENT_TIMESTAMP WHERE telegram_user_id=?').bind(mode, user.id).run();
+    await respondTelegram(env, chatId, mode === 'hours' ? 'چند ساعت فعال بماند؟ یک عدد بین 1 تا 8760 بفرستید.' : 'پس از تأیید عضویت چند عضو غیرفعال شود؟ عددی بین 1 تا 1000000 بفرستید.');
+    return true;
+  }
+  if (wizard.step === 'value') {
+    const amount = Number(value);
+    const valid = Number.isSafeInteger(amount) && (wizard.mode === 'hours' ? amount >= 1 && amount <= 8760 : amount >= 1 && amount <= 1000000);
+    if (!valid || !wizard.telegram_chat_id || !wizard.join_url) {
+      await respondTelegram(env, chatId, wizard.mode === 'hours' ? 'عدد ساعت باید بین 1 تا 8760 باشد.' : 'عدد عضو باید بین 1 تا 1000000 باشد.');
+      return true;
+    }
+    const activeCount = await env.DB.prepare("SELECT COUNT(*) AS n FROM sponsored_channels WHERE status='active'").first<{ n: number }>();
+    if ((activeCount?.n ?? 0) >= 20) { await respondTelegram(env, chatId, 'حداکثر ۲۰ کمپین عضویت اجباری هم‌زمان فعال می‌شود.'); return true; }
+    const duplicate = await env.DB.prepare("SELECT id FROM sponsored_channels WHERE telegram_chat_id=? AND status='active'").bind(wizard.telegram_chat_id).first();
+    if (duplicate) { await respondTelegram(env, chatId, 'این کانال از قبل فعال است؛ ابتدا کمپین فعلی را حذف کنید.'); return true; }
+    const expiresAt = wizard.mode === 'hours' ? new Date(Date.now() + amount * 3600000).toISOString().replace('T', ' ').slice(0, 19) : null;
+    const inserted = await env.DB.prepare(`INSERT INTO sponsored_channels
+      (telegram_chat_id, title, join_url, target_members, expires_at, created_by)
+      VALUES (?, ?, ?, ?, ?, ?)`).bind(wizard.telegram_chat_id, wizard.title ?? 'Sponsored channel', wizard.join_url,
+      wizard.mode === 'members' ? amount : null, expiresAt, user.id).run();
+    const campaignId = Number(inserted.meta.last_row_id);
+    await env.DB.prepare('DELETE FROM sponsor_wizards WHERE telegram_user_id=?').bind(user.id).run();
+    await audit(env, 'sponsor_channel_added', user.id, 'sponsored_channel', String(campaignId), { mode: wizard.mode, amount });
+    await respondTelegram(env, chatId, wizard.mode === 'hours'
+      ? `کانال «${wizard.title}» فعال شد و پس از ${amount} ساعت خودکار از عضویت اجباری خارج می‌شود.`
+      : `کانال «${wizard.title}» فعال شد و پس از ${amount} عضو تأییدشده از عضویت اجباری خارج می‌شود.`);
+    await showSponsorChannels(env, chatId);
+    return true;
+  }
+  return false;
+}
+
 async function handleAdmin(env: Env, user: TgUser, chatId: number, text: string) {
   if (String(user.id) !== env.TELEGRAM_ADMIN_ID) {
     await respondTelegram(env, chatId, 'دسترسی مدیریتی ندارید.');
@@ -52,8 +243,11 @@ async function handleAdmin(env: Env, user: TgUser, chatId: number, text: string)
   }
   await env.DB.prepare('INSERT OR IGNORE INTO admins (telegram_user_id) VALUES (?)').bind(user.id).run();
   const { command, args } = parseCommand(text);
+  if (!text.trim().startsWith('/') || command === '/cancel') {
+    if (await handleSponsorWizardText(env, user, chatId, text)) return;
+  }
   if (command === '/admin' || command === '/start') {
-    await respondTelegram(env, chatId, 'پنل مدیریت\n/status وضعیت\n/pause توقف انتشار\n/resume ادامه انتشار\n/approve ID تأیید انتشار\n/reject ID رد رسانه\n/set کلید مقدار\n/authorize CREATOR_ID مبنای_مجوز یا /authorize * برای مجوز فراگیر\n/retry_job ID تلاش دوبارهٔ job متوقف‌شده');
+    await respondTelegram(env, chatId, 'پنل مدیریت\n/status وضعیت\n/pause توقف انتشار\n/resume ادامه انتشار\n/approve ID تأیید و زمان‌بندی انتشار\n/reject ID رد رسانه\n/set کلید مقدار (publish_times: زمان‌های تهران)\n/broadcast متن پیام به کاربران\n/sponsors مدیریت کانال‌های اسپانسری\n/sponsor_add افزودن کانال به‌صورت مرحله‌ای\n/authorize CREATOR_ID مبنای_مجوز یا /authorize * برای مجوز فراگیر\n/retry_job ID تلاش دوبارهٔ job متوقف‌شده');
     return;
   }
   if (command === '/pause' || command === '/resume') {
@@ -64,21 +258,51 @@ async function handleAdmin(env: Env, user: TgUser, chatId: number, text: string)
     await respondTelegram(env, chatId, paused ? 'انتشار متوقف شد.' : 'انتشار ادامه یافت.');
     return;
   }
+  if (command === '/sponsors') {
+    await showSponsorChannels(env, chatId);
+    return;
+  }
+  if (command === '/sponsor_add') {
+    await beginSponsorWizard(env, user.id, chatId);
+    return;
+  }
+  if (command === '/sponsor_remove') {
+    const sponsorId = Number(args[0]);
+    if (!Number.isSafeInteger(sponsorId) || sponsorId <= 0) { await respondTelegram(env, chatId, 'استفاده: /sponsor_remove ID'); return; }
+    const result = await env.DB.prepare("UPDATE sponsored_channels SET status='removed', end_reason='admin_removed', ended_at=CURRENT_TIMESTAMP WHERE id=? AND status='active'").bind(sponsorId).run();
+    await audit(env, 'sponsor_channel_removed', user.id, 'sponsored_channel', String(sponsorId));
+    await respondTelegram(env, chatId, (result.meta.changes ?? 0) ? 'کانال از عضویت اجباری خارج شد.' : 'کانال فعال پیدا نشد.');
+    await showSponsorChannels(env, chatId);
+    return;
+  }
   if (command === '/status') {
     const counts = await env.DB.prepare("SELECT status, COUNT(*) AS count FROM media GROUP BY status").all<{ status: string; count: number }>();
     const deliveries = await env.DB.prepare("SELECT status, COUNT(*) AS count FROM delivery_requests GROUP BY status").all<{ status: string; count: number }>();
     const deletions = await env.DB.prepare("SELECT status, COUNT(*) AS count FROM deletion_tasks GROUP BY status").all<{ status: string; count: number }>();
+    const candidates = await env.DB.prepare("SELECT COALESCE(outcome, status) AS status, COUNT(*) AS count FROM discovery_url_candidates GROUP BY COALESCE(outcome, status)").all<{ status: string; count: number }>();
+    const inventory = await env.DB.prepare(`SELECT
+      (SELECT COUNT(*) FROM media WHERE status IN ('ready','approved')) AS ready,
+      (SELECT COUNT(*) FROM media WHERE status='published') AS archived,
+      (SELECT COUNT(*) FROM publications WHERE status='pending' AND scheduled_at IS NOT NULL) AS scheduled`).first<{ ready: number; archived: number; scheduled: number }>();
     const format = (items: { results?: { status: string; count: number }[] }) => (items.results ?? []).map((x) => `${x.status}: ${x.count}`).join(', ') || '—';
-    await respondTelegram(env, chatId, `رسانه‌ها: ${format(counts)}\nتحویل‌ها: ${format(deliveries)}\nحذف‌ها: ${format(deletions)}`);
+    await respondTelegram(env, chatId, `رسانه‌ها: ${format(counts)}\nتحویل‌ها: ${format(deliveries)}\nحذف‌ها: ${format(deletions)}\nURLها (واجدشرایط/ردشده/تکراری/صف): ${format(candidates)}\nموجودی آماده: ${inventory?.ready ?? 0}، آرشیو: ${inventory?.archived ?? 0}، زمان‌بندی‌شده: ${inventory?.scheduled ?? 0}`);
     return;
   }
   if (command === '/set') {
     const [key, raw] = args;
     if (!key || raw === undefined || !SETTING_KEYS.has(key)) {
-      await respondTelegram(env, chatId, 'کلید/مقدار نامعتبر است. کلیدهای مجاز: deletion_seconds, token_ttl_seconds, max_requests_per_hour, max_media_bytes, reusable_tokens, allow_repeat_media, preview_enabled, private_delivery_enabled, system_enabled');
+      await respondTelegram(env, chatId, 'کلید/مقدار نامعتبر است. کلیدهای مجاز: deletion_seconds, token_ttl_seconds, max_requests_per_hour, max_media_bytes, reusable_tokens, allow_repeat_media, preview_enabled, private_delivery_enabled, system_enabled, publish_times');
       return;
     }
     let value: unknown;
+    if (key === 'publish_times') {
+      const slots = raw.split(',').map((slot) => slot.trim());
+      if (slots.length < 1 || slots.length > 5 || slots.some((slot) => !/^([01]\d|2[0-3]):[0-5]\d$/.test(slot)) || new Set(slots).size !== slots.length) {
+        await respondTelegram(env, chatId, 'زمان‌ها را با قالب HH:MM و جداشده با ویرگول وارد کنید؛ نمونه: 12:00,15:00,18:00,21:00,00:00');
+        return;
+      }
+      value = slots;
+    } else {
     const boolValue = parseBoolean(raw);
     if (['system_enabled', 'manual_approval', 'preview_enabled', 'private_delivery_enabled', 'reusable_tokens', 'allow_repeat_media'].includes(key)) {
       if (boolValue === null) { await respondTelegram(env, chatId, 'برای این تنظیم true یا false وارد کنید.'); return; }
@@ -95,6 +319,7 @@ async function handleAdmin(env: Env, user: TgUser, chatId: number, text: string)
         return;
       }
       value = number;
+    }
     }
     await env.DB.prepare('INSERT INTO system_settings (key, value_json, updated_by) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_by=excluded.updated_by, updated_at=CURRENT_TIMESTAMP')
       .bind(key, JSON.stringify(value), user.id).run();
@@ -130,9 +355,25 @@ async function handleAdmin(env: Env, user: TgUser, chatId: number, text: string)
     if ((result.meta.changes ?? 0) !== 1) { await respondTelegram(env, chatId, 'رسانه در وضعیت تأییدشدنی نیست.'); return; }
     await env.DB.prepare("INSERT OR IGNORE INTO jobs (kind, idempotency_key, media_id, status, payload_json) VALUES ('publish', ?, ?, 'queued', '{}')").bind(`publish:${mediaId}`, mediaId).run();
     await env.DB.prepare("INSERT OR IGNORE INTO publications (media_id, channel_id, status, caption) VALUES (?, ?, 'pending', (SELECT title FROM media WHERE id=?))").bind(mediaId, Number(env.PUBLIC_CHANNEL_ID), mediaId).run();
+    const title = await env.DB.prepare('SELECT title FROM media WHERE id=?').bind(mediaId).first<{ title: string }>();
+    await reservePublicationSlot(env, mediaId, title?.title ?? '');
     await env.DELIVERY_QUEUE.send({ type: 'publish', media_id: mediaId });
-    await audit(env, 'media_approved', user.id, 'media', String(mediaId));
-    await respondTelegram(env, chatId, `رسانه ${mediaId} برای انتشار صف شد.`);
+    const scheduled = await env.DB.prepare('SELECT scheduled_at FROM publications WHERE media_id=? AND status=\'pending\' ORDER BY id DESC LIMIT 1').bind(mediaId).first<{ scheduled_at: string | null }>();
+    const slotLabel = scheduled?.scheduled_at ? new Intl.DateTimeFormat('fa-IR', { timeZone: 'Asia/Tehran', dateStyle: 'short', timeStyle: 'short' }).format(new Date(scheduled.scheduled_at.replace(' ', 'T') + 'Z')) : 'نامشخص';
+    await audit(env, 'media_approved', user.id, 'media', String(mediaId), { scheduled_at: scheduled?.scheduled_at });
+    await respondTelegram(env, chatId, `رسانه ${mediaId} تأیید شد؛ انتشار برنامه‌ریزی‌شده: ${slotLabel} تهران.`);
+    return;
+  }
+  if (command === '/broadcast') {
+    const messageText = args.join(' ').trim();
+    if (!messageText || messageText.length > 4000) { await respondTelegram(env, chatId, 'استفاده: /broadcast متن پیام (حداکثر ۴۰۰۰ نویسه)'); return; }
+    const created = await env.DB.prepare("INSERT INTO broadcast_jobs (message_text, created_by) VALUES (?, ?)").bind(messageText, user.id).run();
+    const broadcastId = Number(created.meta.last_row_id);
+    await env.DB.prepare('INSERT OR IGNORE INTO broadcast_recipients (broadcast_id, telegram_user_id) SELECT ?, telegram_user_id FROM users WHERE blocked=0').bind(broadcastId).run();
+    const counts = await env.DB.prepare('SELECT COUNT(*) AS total FROM broadcast_recipients WHERE broadcast_id=?').bind(broadcastId).first<{ total: number }>();
+    await env.DB.prepare("UPDATE broadcast_jobs SET total_recipients=? WHERE id=?").bind(counts?.total ?? 0, broadcastId).run();
+    await audit(env, 'broadcast_created', user.id, 'broadcast', String(broadcastId), { recipients: counts?.total ?? 0 });
+    await respondTelegram(env, chatId, `پخش پیام شماره ${broadcastId} برای ${counts?.total ?? 0} کاربر صف شد.`);
     return;
   }
   if (command === '/retry_job') {
@@ -159,7 +400,7 @@ async function handleStart(env: Env, update: TgUpdate, message: TgMessage) {
   if (!user) return;
   const text = message.text ?? '';
   const { command, args } = parseCommand(text);
-  if (String(user.id) === env.TELEGRAM_ADMIN_ID && (command === '/admin' || command === '/pause' || command === '/resume' || command === '/status' || command === '/set' || command === '/authorize' || command === '/disable_creator' || command === '/approve' || command === '/reject' || command === '/retry_job')) {
+  if (String(user.id) === env.TELEGRAM_ADMIN_ID && (!text.trim().startsWith('/') || command === '/cancel' || command === '/admin' || command === '/pause' || command === '/resume' || command === '/status' || command === '/set' || command === '/authorize' || command === '/disable_creator' || command === '/approve' || command === '/reject' || command === '/retry_job' || command === '/broadcast' || command === '/sponsors' || command === '/sponsor_add' || command === '/sponsor_remove')) {
     await handleAdmin(env, user, message.chat.id, text);
     return;
   }
@@ -194,6 +435,18 @@ async function handleStart(env: Env, update: TgUpdate, message: TgMessage) {
     await audit(env, 'token_denied', user.id, 'token');
     return;
   }
+  const missing = await missingMemberships(env, user.id);
+  if (missing.length) {
+    const pending = await env.DB.prepare(`INSERT INTO pending_membership_checks (telegram_user_id, access_token_id, expires_at)
+      VALUES (?, ?, datetime('now', '+30 minutes'))`).bind(user.id, record.token_id).run();
+    const pendingId = Number(pending.meta.last_row_id);
+    const rows: Array<Array<Record<string, string>>> = missing.map((channel) => [{ text: `عضویت در ${channel.title.slice(0, 30)}`, url: channel.join_url }]);
+    rows.push([{ text: 'بررسی عضویت', callback_data: `check:${pendingId}` }]);
+    try { await sendText(env, message.chat.id, 'برای دریافت ویدیو، ابتدا در همهٔ کانال‌های زیر عضو شوید؛ سپس «بررسی عضویت» را بزنید.', { reply_markup: { inline_keyboard: rows } }); }
+    catch { await respondTelegram(env, message.chat.id, 'ابتدا در کانال‌های اجباری عضو شوید و سپس دوباره لینک ویدیو را باز کنید.'); }
+    return;
+  }
+  await recordSponsorVerifications(env, user.id);
   const perHour = await setting(env, 'max_requests_per_hour', 5);
   const recent = await env.DB.prepare("SELECT COUNT(*) AS n FROM delivery_requests WHERE user_telegram_id=? AND requested_at >= datetime('now', '-1 hour') AND status NOT IN ('denied')")
     .bind(user.id).first<{ n: number }>();
@@ -220,13 +473,129 @@ async function handleStart(env: Env, update: TgUpdate, message: TgMessage) {
   await audit(env, 'delivery_requested', user.id, 'media', String(record.media_id));
 }
 
+async function queueRetryDelivery(env: Env, userId: number, priorId: number, uniqueKey: string): Promise<{ ok: boolean; message: string }> {
+  const prior = await env.DB.prepare("SELECT id, access_token_id, media_id FROM delivery_requests WHERE id=? AND user_telegram_id=? AND status='sent'")
+    .bind(priorId, userId).first<{ id: number; access_token_id: number; media_id: number }>();
+  if (!prior) return { ok: false, message: 'امکان ارسال مجدد این درخواست وجود ندارد.' };
+  const perHour = await setting(env, 'max_requests_per_hour', 5);
+  const recent = await env.DB.prepare("SELECT COUNT(*) AS n FROM delivery_requests WHERE user_telegram_id=? AND requested_at >= datetime('now', '-1 hour') AND status NOT IN ('denied')")
+    .bind(userId).first<{ n: number }>();
+  if ((recent?.n ?? 0) >= perHour) return { ok: false, message: 'به سقف درخواست‌های این ساعت رسیده‌اید.' };
+  const inserted = await env.DB.prepare(`INSERT OR IGNORE INTO delivery_requests (idempotency_key, user_telegram_id, media_id, access_token_id, status)
+    VALUES (?, ?, ?, ?, 'pending')`).bind(uniqueKey, userId, prior.media_id, prior.access_token_id).run();
+  if ((inserted.meta.changes ?? 0) === 1) {
+    const request = await env.DB.prepare('SELECT id FROM delivery_requests WHERE idempotency_key=?').bind(uniqueKey).first<{ id: number }>();
+    if (request) await env.DELIVERY_QUEUE.send({ type: 'deliver', delivery_id: request.id });
+  }
+  return { ok: true, message: 'درخواست ارسال مجدد ثبت شد.' };
+}
+
+async function handleTelegramCallback(env: Env, callback: TgCallbackQuery) {
+  const chatId = callback.message?.chat.id ?? callback.from.id;
+  const data = callback.data ?? '';
+  if (data.startsWith('sp:')) {
+    if (String(callback.from.id) !== env.TELEGRAM_ADMIN_ID) {
+      await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: 'دسترسی مدیریتی ندارید.', show_alert: true });
+      return;
+    }
+    if (data === 'sp:add') {
+      await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: 'شروع افزودن کانال' });
+      await beginSponsorWizard(env, callback.from.id, chatId);
+      return;
+    }
+    if (data.startsWith('sp:mode:')) {
+      const mode = data.slice('sp:mode:'.length);
+      if (mode !== 'hours' && mode !== 'members') {
+        await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: 'گزینه نامعتبر است.', show_alert: true });
+        return;
+      }
+      const changed = await env.DB.prepare("UPDATE sponsor_wizards SET step='value', mode=?, updated_at=CURRENT_TIMESTAMP WHERE telegram_user_id=? AND step='mode'").bind(mode, callback.from.id).run();
+      await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: (changed.meta.changes ?? 0) ? 'انتخاب شد.' : 'فرایند افزودن منقضی شده است.', show_alert: (changed.meta.changes ?? 0) === 0 });
+      if ((changed.meta.changes ?? 0) === 1) await respondTelegram(env, chatId, mode === 'hours' ? 'چند ساعت فعال بماند؟ عددی بین 1 تا 8760 بفرستید.' : 'پس از تأیید عضویت چند عضو حذف شود؟ عددی بین 1 تا 1000000 بفرستید.');
+      return;
+    }
+    if (data.startsWith('sp:rm:')) {
+      const id = Number(data.slice('sp:rm:'.length));
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: 'شناسه نامعتبر است.', show_alert: true });
+        return;
+      }
+      const result = await env.DB.prepare("UPDATE sponsored_channels SET status='removed', end_reason='admin_removed', ended_at=CURRENT_TIMESTAMP WHERE id=? AND status='active'").bind(id).run();
+      await audit(env, 'sponsor_channel_removed', callback.from.id, 'sponsored_channel', String(id));
+      await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: (result.meta.changes ?? 0) ? 'کانال از فهرست عضویت اجباری حذف شد.' : 'این کانال دیگر فعال نیست.' });
+      await showSponsorChannels(env, chatId);
+      return;
+    }
+    await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: 'دکمه نامعتبر است.', show_alert: true });
+    return;
+  }
+  if (data.startsWith('check:')) {
+    const id = Number(data.slice(6));
+    const pending = Number.isSafeInteger(id) && id > 0 ? await env.DB.prepare(`SELECT id, access_token_id, expires_at, action, delivery_request_id FROM pending_membership_checks
+      WHERE id=? AND telegram_user_id=? AND consumed_at IS NULL`).bind(id, callback.from.id).first<{ id: number; access_token_id: number; expires_at: string; action: string; delivery_request_id: number | null }>() : null;
+    if (!pending || pending.expires_at <= nowSql()) {
+      await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: 'درخواست منقضی شده؛ لینک ویدیو را دوباره باز کنید.', show_alert: true });
+      return;
+    }
+    const missing = await missingMemberships(env, callback.from.id);
+    if (missing.length) {
+      await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: 'عضویت همهٔ کانال‌ها هنوز تأیید نشده است.', show_alert: true });
+      return;
+    }
+    await recordSponsorVerifications(env, callback.from.id);
+    await env.DB.prepare('UPDATE pending_membership_checks SET consumed_at=CURRENT_TIMESTAMP WHERE id=? AND consumed_at IS NULL').bind(id).run();
+    if (pending.action === 'retry' && pending.delivery_request_id) {
+      const result = await queueRetryDelivery(env, callback.from.id, pending.delivery_request_id, `retry:${callback.id}`);
+      await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: result.message, show_alert: !result.ok });
+      return;
+    }
+    const token = await env.DB.prepare('SELECT token_ciphertext FROM access_tokens WHERE id=? AND revoked_at IS NULL').bind(pending.access_token_id).first<{ token_ciphertext: string }>();
+    if (!token) {
+      await respondTelegram(env, chatId, 'لینک نامعتبر یا منقضی‌شده است.');
+      return;
+    }
+    const plaintext = await decryptToken(token.token_ciphertext, env);
+    await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: 'عضویت تأیید شد.' });
+    const syntheticUpdate = Number.MAX_SAFE_INTEGER - Math.floor(Math.random() * 1_000_000_000);
+    await handleStart(env, { update_id: syntheticUpdate }, { from: callback.from, chat: { id: chatId }, text: `/start ${plaintext}` });
+    return;
+  }
+  if (data.startsWith('retry:')) {
+    const id = Number(data.slice(6));
+    const prior = Number.isSafeInteger(id) && id > 0 ? await env.DB.prepare("SELECT id, user_telegram_id, media_id, access_token_id, status FROM delivery_requests WHERE id=? AND user_telegram_id=? AND status='sent'")
+      .bind(id, callback.from.id).first<{ id: number; user_telegram_id: number; media_id: number; access_token_id: number; status: string }>() : null;
+    if (!prior) {
+      await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: 'امکان ارسال مجدد این درخواست وجود ندارد.', show_alert: true });
+      return;
+    }
+    const missing = await missingMemberships(env, callback.from.id);
+    if (missing.length) {
+      const pending = await env.DB.prepare(`INSERT INTO pending_membership_checks
+        (telegram_user_id, access_token_id, action, delivery_request_id, expires_at)
+        VALUES (?, ?, 'retry', ?, datetime('now', '+30 minutes'))`).bind(callback.from.id, prior.access_token_id, prior.id).run();
+      const pendingId = Number(pending.meta.last_row_id);
+      const rows: Array<Array<Record<string, string>>> = missing.map((channel) => [{ text: `عضویت در ${channel.title.slice(0, 30)}`, url: channel.join_url }]);
+      rows.push([{ text: 'بررسی عضویت', callback_data: `check:${pendingId}` }]);
+      await sendText(env, chatId, 'برای ارسال مجدد، ابتدا در همهٔ کانال‌های اجباری عضو شوید و سپس بررسی عضویت را بزنید.', { reply_markup: { inline_keyboard: rows } });
+      await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: 'لینک‌های عضویت برایتان ارسال شد.' });
+      return;
+    }
+    await recordSponsorVerifications(env, callback.from.id);
+    const result = await queueRetryDelivery(env, callback.from.id, prior.id, `retry:${callback.id}`);
+    await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: result.message, show_alert: !result.ok });
+    return;
+  }
+  await telegramCall(env, 'answerCallbackQuery', { callback_query_id: callback.id, text: 'دکمه نامعتبر است.', show_alert: true });
+}
+
 async function handleTelegramWebhook(request: Request, env: Env): Promise<Response> {
   const secret = request.headers.get('X-Telegram-Bot-Api-Secret-Token') ?? '';
   if (!env.TELEGRAM_WEBHOOK_SECRET || !constantTimeEqual(secret, env.TELEGRAM_WEBHOOK_SECRET)) return json({ error: 'unauthorized' }, 401);
   let update: TgUpdate;
   try { update = await request.json() as TgUpdate; } catch { return json({ error: 'invalid_json' }, 400); }
   if (!Number.isSafeInteger(update.update_id)) return json({ error: 'invalid_update' }, 400);
-  if (update.message?.text) await handleStart(env, update, update.message);
+  if (update.callback_query) await handleTelegramCallback(env, update.callback_query);
+  else if (update.message?.text) await handleStart(env, update, update.message);
   return json({ ok: true });
 }
 
@@ -278,6 +647,7 @@ interface DiscoveryCandidateInput {
   view_count?: number; published_at?: string; estimated_size?: number | null;
 }
 const MAX_DISCOVERY_BATCH = 50;
+const MAX_DISCOVERY_URL_BATCH = 200;
 const MAX_DISCOVERY_ATTEMPTS = 5;
 function processorAuthorized(request: Request, env: Env): boolean {
   const key = request.headers.get('X-Processor-Key') ?? '';
@@ -367,22 +737,33 @@ async function handleDiscoveryUrlSubmit(request: Request, env: Env): Promise<Res
   if (!processorAuthorized(request, env)) return json({ error: 'unauthorized' }, 401);
   let input: { urls?: unknown[] };
   try { input = await request.json() as typeof input; } catch { return json({ error: 'invalid_json' }, 400); }
-  if (!Array.isArray(input.urls) || input.urls.length < 1 || input.urls.length > MAX_DISCOVERY_BATCH) {
-    return json({ error: 'invalid_batch_size', max_items: MAX_DISCOVERY_BATCH }, 400);
+  if (!Array.isArray(input.urls) || input.urls.length < 1 || input.urls.length > MAX_DISCOVERY_URL_BATCH) {
+    return json({ error: 'invalid_batch_size', max_items: MAX_DISCOVERY_URL_BATCH }, 400);
   }
   if (input.urls.some((raw) => typeof raw !== 'string' || raw.length > 2048 || !validPornhubVideoUrl(raw))) {
     return json({ error: 'invalid_candidate_url' }, 400);
   }
+  const batchInsert = await env.DB.prepare('INSERT INTO discovery_batches (requested_urls) VALUES (?)').bind(input.urls.length).run();
+  const batchId = Number(batchInsert.meta.last_row_id);
   let accepted = 0;
   let duplicates = 0;
   for (const raw of input.urls as string[]) {
     const canonicalUrl = new URL(raw).href;
-    const result = await env.DB.prepare(`INSERT OR IGNORE INTO discovery_url_candidates (canonical_url) VALUES (?)`)
-      .bind(canonicalUrl).run();
+    const result = await env.DB.prepare(`INSERT OR IGNORE INTO discovery_url_candidates (canonical_url, batch_id) VALUES (?, ?)`)
+      .bind(canonicalUrl, batchId).run();
     if ((result.meta.changes ?? 0) === 1) accepted += 1;
     else duplicates += 1;
   }
-  return json({ ok: true, received: input.urls.length, accepted, duplicates });
+  await env.DB.prepare("UPDATE discovery_batches SET accepted_urls=?, duplicate_urls=?, submitted=1, status='queued' WHERE id=?")
+    .bind(accepted, duplicates, batchId).run();
+  const inventory = await env.DB.prepare(`SELECT
+      (SELECT COUNT(*) FROM media WHERE status IN ('ready','approved')) AS ready,
+      (SELECT COUNT(*) FROM media WHERE status='published') AS archived,
+      (SELECT COUNT(*) FROM publications WHERE status='pending' AND scheduled_at IS NOT NULL) AS scheduled`)
+    .first<{ ready: number; archived: number; scheduled: number }>();
+  try { await sendText(env, env.TELEGRAM_ADMIN_ID, `بستهٔ URL شماره ${batchId}: پذیرفته‌شده ${accepted}، تکراری ${duplicates}، در انتظار بررسی واجدشرایط‌بودن ${accepted}. موجودی آماده ${inventory?.ready ?? 0}، آرشیو ${inventory?.archived ?? 0}، زمان‌بندی‌شده ${inventory?.scheduled ?? 0}.`); }
+  catch { console.error('discovery_batch_notice_failed'); }
+  return json({ ok: true, batch_id: batchId, received: input.urls.length, accepted, duplicates });
 }
 
 async function handleDiscoveryUrlClaim(request: Request, env: Env): Promise<Response> {
@@ -406,12 +787,25 @@ async function handleDiscoveryUrlClaim(request: Request, env: Env): Promise<Resp
 
 async function handleDiscoveryUrlResult(request: Request, env: Env, outcome: 'complete' | 'fail'): Promise<Response> {
   if (!processorAuthorized(request, env)) return json({ error: 'unauthorized' }, 401);
-  let input: { candidate_id?: number; error?: string };
+  let input: { candidate_id?: number; error?: string; outcome?: string; reason?: string };
   try { input = await request.json() as typeof input; } catch { return json({ error: 'invalid_json' }, 400); }
   if (!Number.isSafeInteger(input.candidate_id) || (input.candidate_id ?? 0) <= 0) return json({ error: 'invalid_candidate_id' }, 400);
   if (outcome === 'complete') {
-    const result = await env.DB.prepare("UPDATE discovery_url_candidates SET status='done', lease_until=NULL, last_error=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='leased'")
-      .bind(input.candidate_id).run();
+    const result = await env.DB.prepare("UPDATE discovery_url_candidates SET status='done', outcome=?, outcome_reason=?, lease_until=NULL, last_error=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='leased'")
+      .bind(['qualified', 'rejected', 'duplicate'].includes(input.outcome ?? '') ? input.outcome! : 'qualified', String(input.reason ?? '').slice(0, 250) || null, input.candidate_id).run();
+    const batch = await env.DB.prepare('SELECT batch_id FROM discovery_url_candidates WHERE id=?').bind(input.candidate_id).first<{ batch_id: number | null }>();
+    if (batch?.batch_id) {
+      const finished = await env.DB.prepare("UPDATE discovery_batches SET status='complete', completed_at=CURRENT_TIMESTAMP WHERE id=? AND status!='complete' AND submitted=1 AND NOT EXISTS (SELECT 1 FROM discovery_url_candidates WHERE batch_id=? AND status NOT IN ('done','dead'))")
+        .bind(batch.batch_id, batch.batch_id).run();
+      if ((finished.meta.changes ?? 0) === 1) {
+        const results = await env.DB.prepare(`SELECT outcome, COUNT(*) AS count FROM discovery_url_candidates WHERE batch_id=? GROUP BY outcome`).bind(batch.batch_id).all<{ outcome: string | null; count: number }>();
+        const totals = new Map((results.results ?? []).map((row) => [row.outcome ?? 'pending', row.count]));
+        const metric = await env.DB.prepare(`SELECT COUNT(*) AS scheduled FROM publications WHERE status='pending' AND scheduled_at IS NOT NULL`).first<{ scheduled: number }>();
+        const message = `نتیجهٔ بستهٔ URL ${batch.batch_id}: واجدشرایط ${totals.get('qualified') ?? 0}، ردشده ${totals.get('rejected') ?? 0}، تکراری ${totals.get('duplicate') ?? 0}، در انتظار ${totals.get('pending') ?? 0}. زمان‌بندی‌شده ${metric?.scheduled ?? 0}.`;
+        try { await sendText(env, env.TELEGRAM_ADMIN_ID, message); } catch { console.error('discovery_batch_result_notice_failed'); }
+        await env.DB.prepare('UPDATE discovery_batches SET notification_sent=1 WHERE id=?').bind(batch.batch_id).run();
+      }
+    }
     return json({ ok: true, completed: (result.meta.changes ?? 0) === 1 });
   }
   const error = String(input.error ?? 'processing failed').slice(0, 300);
@@ -437,7 +831,7 @@ async function handleSourceCheck(request: Request, env: Env): Promise<Response> 
   if (input.estimated_size && input.estimated_size > cap) return json({ error: 'media_too_large', max_bytes: cap }, 413);
   if (input.sha256 && !/^[a-f0-9]{64}$/i.test(input.sha256)) return json({ error: 'invalid_sha256' }, 400);
   const existing = await env.DB.prepare(`SELECT id, status FROM media WHERE (source_id=? AND external_id=?)
-      OR (? IS NOT NULL AND sha256=?) LIMIT 1`).bind(source.id, input.external_id, input.sha256 ?? null, input.sha256?.toLowerCase() ?? null)
+      OR canonical_url=? OR (? IS NOT NULL AND sha256=?) LIMIT 1`).bind(source.id, input.external_id, input.canonical_url, input.sha256 ?? null, input.sha256?.toLowerCase() ?? null)
     .first<{ id: number; status: string }>();
   if (existing) {
     const key = `process:${await sha256Hex(`${input.creator_id}:${input.external_id}`)}`;
@@ -512,8 +906,9 @@ async function handleIngest(request: Request, env: Env): Promise<Response> {
     .bind(input.creator_id, input.creator_id).first<{ id: number }>();
   if (!source) { await audit(env, 'ingest_source_denied', null, 'source', input.creator_id); return json({ error: 'source_not_authorized' }, 403); }
   const processingKey = `process:${await sha256Hex(`${input.creator_id}:${input.external_id}`)}`;
-  const duplicate = await env.DB.prepare('SELECT id, status FROM media WHERE source_id=? AND external_id=?')
-    .bind(source.id, input.external_id).first<{ id: number; status: string }>();
+  const duplicate = await env.DB.prepare(`SELECT id, status FROM media WHERE (source_id=? AND external_id=?)
+      OR canonical_url=? OR sha256=? LIMIT 1`)
+    .bind(source.id, input.external_id, input.canonical_url, input.sha256.toLowerCase()).first<{ id: number; status: string }>();
   if (duplicate) {
     await env.DB.prepare("UPDATE jobs SET status='succeeded', lease_until=NULL, updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=? AND kind='process'").bind(processingKey).run();
     return json({ ok: true, duplicate: true, media_id: duplicate.id, status: duplicate.status });
@@ -548,6 +943,7 @@ async function handleIngest(request: Request, env: Env): Promise<Response> {
       .bind(`publish:${mediaId}`, mediaId).run();
     await env.DB.prepare('INSERT INTO publications (media_id, channel_id, status, caption) VALUES (?, ?, ?, ?)')
       .bind(mediaId, Number(env.PUBLIC_CHANNEL_ID), 'pending', input.title.slice(0, 1024)).run();
+    await reservePublicationSlot(env, mediaId, input.title.slice(0, 1024));
     await env.DELIVERY_QUEUE.send({ type: 'publish', media_id: mediaId });
   }
   await env.DB.prepare("UPDATE jobs SET status='succeeded', lease_until=NULL, last_error=NULL, updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=? AND kind='process'").bind(processingKey).run();
@@ -563,6 +959,23 @@ async function publishMedia(env: Env, mediaId: number): Promise<number | null> {
   const paused = await setting(env, 'publishing_paused', false);
   const previewEnabled = await setting(env, 'preview_enabled', true);
   if (!enabled || paused || !previewEnabled) return 60;
+  const publication = await env.DB.prepare('SELECT scheduled_at, caption FROM publications WHERE media_id=? AND status IN (\'pending\', \'failed\') ORDER BY id DESC LIMIT 1').bind(mediaId).first<{ scheduled_at: string | null; caption: string | null }>();
+  if (!publication) return null;
+  if (!publication.scheduled_at) {
+    await reservePublicationSlot(env, mediaId, publication.caption ?? '');
+    return 60;
+  }
+  const scheduledAt = Date.parse(publication.scheduled_at.replace(' ', 'T') + 'Z');
+  if (scheduledAt > Date.now()) return Math.max(1, Math.ceil((scheduledAt - Date.now()) / 1000));
+  const missingThumbnail = await env.DB.prepare('SELECT thumbnail_url FROM media WHERE id=?').bind(mediaId).first<{ thumbnail_url: string | null }>();
+  if (!missingThumbnail?.thumbnail_url) {
+    await env.DB.batch([
+      env.DB.prepare("UPDATE media SET status='failed', updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='ready'").bind(mediaId),
+      env.DB.prepare("UPDATE publications SET status='failed', error_text='thumbnail missing' WHERE media_id=? AND status='pending'").bind(mediaId),
+    ]);
+    try { await sendText(env, env.TELEGRAM_ADMIN_ID, `انتشار متوقف شد: thumbnail برای رسانه ${mediaId} موجود نیست؛ مورد برای بررسی نیازمند اصلاح است.`); } catch { console.error('thumbnail_missing_notice_failed'); }
+    return null;
+  }
   const claimed = await env.DB.prepare("UPDATE media SET status='publishing', updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='ready'").bind(mediaId).run();
   if ((claimed.meta.changes ?? 0) !== 1) return null;
   await env.DB.prepare("UPDATE jobs SET status='running', attempts=attempts+1, lease_until=datetime('now', '+120 seconds'), updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=? AND status IN ('queued', 'running')")
@@ -576,26 +989,13 @@ async function publishMedia(env: Env, mediaId: number): Promise<number | null> {
   const token = await decryptToken(media.token_ciphertext, env);
   const category = media.category_id ? await env.DB.prepare('SELECT name FROM categories WHERE id=?').bind(media.category_id).first<{ name: string }>() : null;
   const duration = media.duration_seconds ? `${Math.floor(media.duration_seconds / 60)}:${String(media.duration_seconds % 60).padStart(2, '0')}` : 'نامشخص';
-  const caption = `${media.title}\nدسته: ${category?.name ?? 'عمومی'}\nمدت: ${duration}\nکیفیت: ${media.quality ?? 'نامشخص'}\nدریافت خصوصی: از دکمه زیر`;
+  const categoryTag = (category?.name ?? 'general').normalize('NFKD').replace(/[^A-Za-z0-9_]/g, '').slice(0, 32) || 'general';
+  const caption = `${media.title}\n#${categoryTag}\nمدت: ${duration}\nکیفیت: ${media.quality ?? 'نامشخص'}`;
   try {
-    const keyboard = { inline_keyboard: [[{ text: 'دریافت خصوصی', url: `https://t.me/${env.TELEGRAM_BOT_USERNAME}?start=${token}` }]] };
-    let sent: { message_id: number };
-    if (media.thumbnail_url) {
-      try {
-        sent = await telegramCall<{ message_id: number }>(env, 'sendPhoto', {
-          chat_id: env.PUBLIC_CHANNEL_ID, photo: media.thumbnail_url, caption: caption.slice(0, 1024), reply_markup: keyboard,
-        });
-      } catch (thumbnailError) {
-        if (thumbnailError instanceof TelegramError && thumbnailError.code === 429) throw thumbnailError;
-        sent = await telegramCall<{ message_id: number }>(env, 'sendMessage', {
-          chat_id: env.PUBLIC_CHANNEL_ID, text: caption.slice(0, 4000), reply_markup: keyboard,
-        });
-      }
-    } else {
-      sent = await telegramCall<{ message_id: number }>(env, 'sendMessage', {
-        chat_id: env.PUBLIC_CHANNEL_ID, text: caption.slice(0, 4000), reply_markup: keyboard,
-      });
-    }
+    const keyboard = { inline_keyboard: [[{ text: 'مشاهده فیلم', url: `https://t.me/${env.TELEGRAM_BOT_USERNAME}?start=${token}` }]] };
+    const sent = await telegramCall<{ message_id: number }>(env, 'sendPhoto', {
+      chat_id: env.PUBLIC_CHANNEL_ID, photo: media.thumbnail_url, caption: caption.slice(0, 1024), reply_markup: keyboard,
+    });
     await env.DB.batch([
       env.DB.prepare("UPDATE media SET status='published', updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='publishing'").bind(mediaId),
       env.DB.prepare("UPDATE publications SET status='published', telegram_message_id=?, published_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'").bind(sent.message_id, media.publication_id),
@@ -605,6 +1005,15 @@ async function publishMedia(env: Env, mediaId: number): Promise<number | null> {
     return null;
   } catch (error) {
     const description = error instanceof Error ? error.message : 'unknown';
+    if (error instanceof TelegramError && error.code === 400) {
+      await env.DB.batch([
+        env.DB.prepare("UPDATE media SET status='failed', updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='publishing'").bind(mediaId),
+        env.DB.prepare("UPDATE publications SET status='failed', error_text=? WHERE id=? AND status='pending'").bind(description.slice(0, 500), media.publication_id),
+        env.DB.prepare("UPDATE jobs SET status='failed', lease_until=NULL, last_error=?, updated_at=CURRENT_TIMESTAMP WHERE idempotency_key=?").bind(description.slice(0, 500), `publish:${mediaId}`),
+      ]);
+      try { await sendText(env, env.TELEGRAM_ADMIN_ID, `پست رسانه ${mediaId} به‌دلیل خطای thumbnail/درخواست Telegram منتشر نشد؛ جزئیات در لاگ Worker ثبت شد.`); } catch { console.error('thumbnail_publish_notice_failed'); }
+      return null;
+    }
     if (error instanceof TelegramError && error.code === 429) {
       await env.DB.prepare("UPDATE media SET status='ready', updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='publishing'").bind(mediaId).run();
       await env.DB.prepare("UPDATE jobs SET status='queued', lease_until=NULL, available_at=datetime('now', ?), last_error=? WHERE idempotency_key=?")
@@ -643,6 +1052,7 @@ async function deliverMedia(env: Env, deliveryId: number): Promise<number | null
       chat_id: delivery.user_telegram_id,
       from_chat_id: media.telegram_storage_chat_id,
       message_id: media.telegram_storage_message_id,
+      reply_markup: { inline_keyboard: [[{ text: 'ارسال مجدد', callback_data: `retry:${deliveryId}` }]] },
     });
     const seconds = await setting(env, 'deletion_seconds', 20);
     const runAt = new Date(Date.now() + seconds * 1000).toISOString().replace('T', ' ').replace('Z', '').slice(0, 19);
@@ -658,6 +1068,8 @@ async function deliverMedia(env: Env, deliveryId: number): Promise<number | null
     }
     try { await audit(env, 'delivery_sent', delivery.user_telegram_id, 'media', String(delivery.media_id), { message_id: sent.message_id }); }
     catch { console.error('delivery_audit_write_failed'); }
+    try { await sendText(env, delivery.user_telegram_id, 'اگر فایل پس از ۲۰ ثانیه حذف شد، برای ارسال دوباره دکمه را بزنید.', { reply_markup: { inline_keyboard: [[{ text: 'ارسال مجدد', callback_data: `retry:${deliveryId}` }]] } }); }
+    catch { console.error('delivery_retry_button_failed'); }
     return null;
   } catch (error) {
     const description = error instanceof Error ? error.message : 'unknown';
@@ -673,6 +1085,33 @@ async function deliverMedia(env: Env, deliveryId: number): Promise<number | null
     await audit(env, isExplicitClientError ? 'delivery_failed' : 'delivery_uncertain', delivery.user_telegram_id, 'media', String(delivery.media_id));
     return null;
   }
+}
+
+async function sendBroadcastRecipient(env: Env, recipientId: number): Promise<number | null> {
+  const recipient = await env.DB.prepare(`SELECT r.id, r.broadcast_id, r.telegram_user_id, r.status, b.message_text
+    FROM broadcast_recipients r JOIN broadcast_jobs b ON b.id=r.broadcast_id WHERE r.id=?`).bind(recipientId)
+    .first<{ id: number; broadcast_id: number; telegram_user_id: number; status: string; message_text: string }>();
+  if (!recipient || recipient.status !== 'queued') return null;
+  const claim = await env.DB.prepare("UPDATE broadcast_recipients SET status='sending', attempts=attempts+1, lease_until=datetime('now', '+2 minutes'), updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='queued'").bind(recipientId).run();
+  if ((claim.meta.changes ?? 0) !== 1) return null;
+  try {
+    await sendText(env, recipient.telegram_user_id, recipient.message_text);
+    await env.DB.batch([
+      env.DB.prepare("UPDATE broadcast_recipients SET status='sent', lease_until=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='sending'").bind(recipientId),
+      env.DB.prepare('UPDATE broadcast_jobs SET sent_count=sent_count+1 WHERE id=?').bind(recipient.broadcast_id),
+    ]);
+  } catch (error) {
+    const description = error instanceof Error ? error.message : 'unknown';
+    const blocked = error instanceof TelegramError && error.code === 403;
+    await env.DB.batch([
+      env.DB.prepare("UPDATE broadcast_recipients SET status='failed', lease_until=NULL, last_error=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='sending'").bind(description.slice(0, 500), recipientId),
+      env.DB.prepare('UPDATE broadcast_jobs SET failed_count=failed_count+1 WHERE id=?').bind(recipient.broadcast_id),
+      ...(blocked ? [env.DB.prepare('UPDATE users SET blocked=1 WHERE telegram_user_id=?').bind(recipient.telegram_user_id)] : []),
+    ]);
+  }
+  const pending = await env.DB.prepare("SELECT COUNT(*) AS n FROM broadcast_recipients WHERE broadcast_id=? AND status IN ('queued','sending')").bind(recipient.broadcast_id).first<{ n: number }>();
+  if ((pending?.n ?? 0) === 0) await env.DB.prepare("UPDATE broadcast_jobs SET status='complete', completed_at=CURRENT_TIMESTAMP WHERE id=?").bind(recipient.broadcast_id).run();
+  return null;
 }
 
 async function deleteMessage(env: Env, taskId: number): Promise<number | null> {
@@ -712,6 +1151,7 @@ async function handleQueue(batch: QueueBatch<QueueMessage>, env: Env) {
       if (body.type === 'publish') delay = await publishMedia(env, body.media_id);
       else if (body.type === 'deliver') delay = await deliverMedia(env, body.delivery_id);
       else if (body.type === 'delete') delay = await deleteMessage(env, body.task_id);
+      else if (body.type === 'broadcast') delay = await sendBroadcastRecipient(env, body.recipient_id);
       if (delay !== null) message.retry({ delaySeconds: Math.max(1, Math.min(delay, 43200)) });
       else message.ack();
     } catch (error) {
@@ -722,6 +1162,7 @@ async function handleQueue(batch: QueueBatch<QueueMessage>, env: Env) {
 }
 
 async function scheduled(_controller: ScheduledController, env: Env) {
+  await closeCompletedSponsors(env);
   // A send that outlived its lease has an ambiguous external outcome; never resend it automatically.
   const uncertain = await env.DB.prepare("UPDATE delivery_requests SET status='uncertain', send_lease_until=NULL, error_text='send lease expired; manual reconciliation required' WHERE status='sending' AND send_lease_until < CURRENT_TIMESTAMP").run();
   if ((uncertain.meta.changes ?? 0) > 0) await audit(env, 'delivery_lease_expired', null, 'delivery', undefined, { count: uncertain.meta.changes });
@@ -732,8 +1173,15 @@ async function scheduled(_controller: ScheduledController, env: Env) {
   for (const task of due.results ?? []) await env.DELETE_QUEUE.send({ type: 'delete', task_id: task.id });
   const pendingDeliveries = await env.DB.prepare("SELECT id FROM delivery_requests WHERE status='pending' AND next_attempt_at <= CURRENT_TIMESTAMP ORDER BY requested_at LIMIT 100").all<{ id: number }>();
   for (const item of pendingDeliveries.results ?? []) await env.DELIVERY_QUEUE.send({ type: 'deliver', delivery_id: item.id });
-  const readyMedia = await env.DB.prepare("SELECT m.id FROM media m JOIN jobs j ON j.media_id=m.id WHERE m.status='ready' AND j.kind='publish' AND j.status='queued' AND j.available_at <= CURRENT_TIMESTAMP ORDER BY m.created_at LIMIT 100").all<{ id: number }>();
+  const readyMedia = await env.DB.prepare(`SELECT m.id FROM media m JOIN jobs j ON j.media_id=m.id JOIN publications p ON p.media_id=m.id
+    WHERE m.status='ready' AND j.kind='publish' AND j.status='queued' AND j.available_at <= CURRENT_TIMESTAMP
+      AND p.status='pending' AND p.scheduled_at <= CURRENT_TIMESTAMP ORDER BY p.scheduled_at LIMIT 100`).all<{ id: number }>();
   for (const item of readyMedia.results ?? []) await env.DELIVERY_QUEUE.send({ type: 'publish', media_id: item.id });
+  await env.DB.prepare("UPDATE broadcast_recipients SET status='queued', lease_until=NULL WHERE status='sending' AND lease_until < CURRENT_TIMESTAMP").run();
+  await env.DB.prepare("UPDATE broadcast_jobs SET status='sending' WHERE status='queued'").run();
+  const broadcastRecipients = await env.DB.prepare(`SELECT r.id FROM broadcast_recipients r JOIN broadcast_jobs b ON b.id=r.broadcast_id
+    WHERE r.status='queued' AND b.status='sending' ORDER BY r.id LIMIT 100`).all<{ id: number }>();
+  for (const recipient of broadcastRecipients.results ?? []) await env.DELIVERY_QUEUE.send({ type: 'broadcast', recipient_id: recipient.id });
 }
 
 export default {

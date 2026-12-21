@@ -41,13 +41,13 @@ describe('HTTP security boundaries', () => {
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({ error: 'invalid_batch_size', max_items: 50 });
   });
-  it('bounds URL-only discovery batches before database access', async () => {
+  it('bounds URL-only discovery batches at 200 before database access', async () => {
     const response = await worker.fetch(new Request('https://worker.test/internal/discovery/urls/submit', {
       method: 'POST', headers: { 'content-type': 'application/json', 'X-Processor-Key': 'processor-secret' },
-      body: JSON.stringify({ urls: Array.from({ length: 51 }, () => 'https://www.pornhub.com/view_video.php?viewkey=v1') }),
+      body: JSON.stringify({ urls: Array.from({ length: 201 }, () => 'https://www.pornhub.com/view_video.php?viewkey=v1') }),
     }), env);
     expect(response.status).toBe(400);
-    expect(await response.json()).toEqual({ error: 'invalid_batch_size', max_items: 50 });
+    expect(await response.json()).toEqual({ error: 'invalid_batch_size', max_items: 200 });
   });
   it('queues valid URL-only candidates without requiring local metadata', async () => {
     const statements: { sql: string; values: unknown[] }[] = [];
@@ -58,10 +58,13 @@ describe('HTTP security boundaries', () => {
             return {
               async run() {
                 statements.push({ sql, values });
-                return { meta: { changes: 1 } };
+                return { meta: { changes: 1, last_row_id: 7 } };
               },
+              async first() { return { ready: 0, archived: 0, scheduled: 0 }; },
+              async all() { return { results: [] }; },
             };
           },
+          async first() { return { ready: 0, archived: 0, scheduled: 0 }; },
         };
       },
     } as unknown as Env['DB'];
@@ -70,9 +73,9 @@ describe('HTTP security boundaries', () => {
       body: JSON.stringify({ urls: ['https://www.pornhub.com/view_video.php?viewkey=video1'] }),
     }), { ...env, DB: mockDb });
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ ok: true, received: 1, accepted: 1, duplicates: 0 });
-    expect(statements[0].sql).toContain('discovery_url_candidates');
-    expect(statements[0].values).toEqual(['https://www.pornhub.com/view_video.php?viewkey=video1']);
+    expect(await response.json()).toEqual({ ok: true, batch_id: 7, received: 1, accepted: 1, duplicates: 0 });
+    expect(statements.some((statement) => statement.sql.includes('discovery_url_candidates'))).toBe(true);
+    expect(statements[1].values).toEqual(['https://www.pornhub.com/view_video.php?viewkey=video1', 7]);
   });
   it('rejects URL-only candidates outside the Pornhub HTTPS allowlist before database access', async () => {
     const response = await worker.fetch(new Request('https://worker.test/internal/discovery/urls/submit', {

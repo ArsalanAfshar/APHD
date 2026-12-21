@@ -106,10 +106,10 @@ def test_popular_recent_filters_then_ranks_candidates():
     assert [item.external_id for item in result] == ["high", "low"]
 
 
-def test_discovery_batch_allows_50_and_rejects_more():
-    DiscoveryConfig(max_results=50, max_scan=50).validate()
+def test_url_discovery_batch_allows_200_and_rejects_more():
+    DiscoveryConfig(max_results=200, max_scan=200).validate()
     with pytest.raises(ValueError):
-        DiscoveryConfig(max_results=51, max_scan=100).validate()
+        DiscoveryConfig(max_results=201, max_scan=250).validate()
 
 
 def test_repeated_connection_closures_stop_before_scanning_every_candidate():

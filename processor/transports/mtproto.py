@@ -4,7 +4,7 @@ import asyncio
 import os
 from pathlib import Path
 
-from telethon import TelegramClient
+from telethon import TelegramClient, functions, types, utils
 from telethon.sessions import StringSession
 
 from processor.transports.base import StoredMessage
@@ -29,12 +29,34 @@ class MtprotoTransport:
             try:
                 if not await client.is_user_authorized():
                     raise RuntimeError("MTProto session is not authorized; generate it interactively outside CI and store it as a secret")
-                message = await client.send_file(
-                    chat_id,
-                    str(path),
-                    caption=caption[:1024],
-                    force_document=True,
-                    part_size_kb=512,
+                last_reported = -1
+                def report_progress(current: int, total: int) -> None:
+                    nonlocal last_reported
+                    percent = int(current * 100 / total) if total else 0
+                    if percent == 100 or percent // 5 > last_reported // 5:
+                        last_reported = percent
+                        print(f"stage=telegram_upload progress={percent}% uploaded_bytes={current} total_bytes={total}", flush=True)
+                print(f"stage=telegram_upload_started bytes={path.stat().st_size}", flush=True)
+
+                async def upload_as_spoiler_video():
+                    uploaded_file = await client.upload_file(
+                        str(path), file_size=path.stat().st_size, progress_callback=report_progress,
+                    )
+                    attributes, mime_type = utils.get_attributes(str(path), supports_streaming=True)
+                    media = types.InputMediaUploadedDocument(
+                        file=uploaded_file, mime_type=mime_type, attributes=attributes,
+                        force_file=False, spoiler=True,
+                    )
+                    entity = await client.get_input_entity(chat_id)
+                    request = functions.messages.SendMediaRequest(entity, media, message=caption[:1024])
+                    response = await client(request)
+                    sent_message = client._get_response_message(request, response, entity)
+                    if sent_message is None:
+                        raise RuntimeError("Telegram upload completed without a message response")
+                    return sent_message
+
+                message = await asyncio.wait_for(
+                    upload_as_spoiler_video(), timeout=float(os.environ.get("TELEGRAM_UPLOAD_TIMEOUT_SECONDS", "14400")),
                 )
                 if isinstance(message, list):
                     if len(message) != 1:
