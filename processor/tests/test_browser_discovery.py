@@ -4,8 +4,13 @@ from pathlib import Path
 
 import pytest
 from playwright import sync_api
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-from processor.source.browser_discovery import default_browser_profile_dir, discover_with_chromium
+from processor.source.browser_discovery import (
+    VISUAL_MEDIA_HIDE_SCRIPT,
+    default_browser_profile_dir,
+    discover_with_chromium,
+)
 from processor.source.discovery import DiscoveryConfig
 from processor.source.pornhub import SourceRejected
 
@@ -42,26 +47,24 @@ class FakeLocator:
 
 
 class FakePage:
-    def __init__(self, gate_state=None):
-        self.gate_state = gate_state or {"body": "Listing", "controls": []}
-        self.hrefs = [
+    def __init__(self, hrefs=None, timeout=False):
+        self.hrefs = hrefs if hrefs is not None else [
             "/view_video.php?viewkey=video1",
             "https://www.pornhub.com/view_video.php?viewkey=video1",
             "https://example.com/view_video.php?viewkey=bad",
         ]
-        self.confirm_clicked = False
-        self.frames = [self]
+        self.timeout = timeout
+        self.locator_calls = []
 
     def goto(self, _url, **_kwargs):
         return FakeResponse()
 
     def wait_for_function(self, _script, **_kwargs):
-        return None
-
-    def evaluate(self, _script):
-        return self.gate_state
+        if self.timeout:
+            raise PlaywrightTimeoutError("timed out")
 
     def locator(self, selector):
+        self.locator_calls.append(selector)
         return FakeLocator(self.hrefs if 'viewkey' in selector else [])
 
 
@@ -71,9 +74,13 @@ class FakeContext:
         self.page = page
         self.closed = False
         self.route_handler = None
+        self.init_scripts = []
 
     def route(self, _pattern, handler):
         self.route_handler = handler
+
+    def add_init_script(self, script):
+        self.init_scripts.append(script)
 
     def new_page(self):
         return self.page
@@ -116,64 +123,49 @@ def fake_playwright(monkeypatch, page):
             return False
 
     monkeypatch.setattr(sync_api, "sync_playwright", lambda: FakePlaywrightManager())
-    return browser, context
+    return browser, context, FakePlaywright.chromium
 
 
-def test_browser_discovery_returns_only_deduplicated_urls_in_hidden_browser(monkeypatch, tmp_path):
+def test_browser_discovery_is_visible_but_hides_visual_media(monkeypatch, tmp_path):
     page = FakePage()
-    browser, context = fake_playwright(monkeypatch, page)
+    browser, context, chromium = fake_playwright(monkeypatch, page)
     config = DiscoveryConfig(max_results=1, max_scan=2, discovery_urls=("https://www.pornhub.com/video?o=mr",))
     urls = discover_with_chromium(config, profile_dir=tmp_path / "unused-profile")
     assert urls == ["https://www.pornhub.com/view_video.php?viewkey=video1"]
+    assert chromium.launch_options == {"channel": "chrome", "headless": False}
     assert context.closed is True
     assert browser.closed is True
     assert context.route_handler is not None
+    assert context.init_scripts == [VISUAL_MEDIA_HIDE_SCRIPT]
+    assert "img, video, audio, picture, canvas, svg" in VISUAL_MEDIA_HIDE_SCRIPT
+    assert "background-image: none !important" in VISUAL_MEDIA_HIDE_SCRIPT
 
 
-def test_age_gate_shows_only_local_confirmation_then_clicks_gate(monkeypatch):
-    page = FakePage({
-        "body": "You must be 18 years old or older to enter. I am 18 or older",
-        "controls": [{"index": 0, "label": "I am 18 or older"}],
-    })
-    browser, _context = fake_playwright(monkeypatch, page)
-    prompts = []
+def test_age_gate_is_left_for_user_to_confirm_in_visible_page(monkeypatch, capsys):
+    page = FakePage()
+    browser, _context, _chromium = fake_playwright(monkeypatch, page)
     config = DiscoveryConfig(max_results=1, max_scan=1, discovery_urls=("https://www.pornhub.com/video?o=mr",))
-    result = discover_with_chromium(config, age_confirm=lambda prompt: prompts.append(prompt) or True)
+    result = discover_with_chromium(config)
     assert result == ["https://www.pornhub.com/view_video.php?viewkey=video1"]
-    assert prompts == ["You must be 18 years old or older to enter."]
+    assert page.locator_calls == ['a[href*="viewkey="]']
+    assert "confirm it manually" in capsys.readouterr().out
     assert browser.closed is True
 
 
-def test_age_gate_control_in_embedded_frame_is_found_and_confirmed(monkeypatch):
-    page = FakePage({"body": "You must be 18 years old or older to enter", "controls": []})
-    embedded_frame = FakePage({
-        "body": "",
-        "controls": [{"index": 0, "label": "I am 18 or older"}],
-    })
-    page.frames = [page, embedded_frame]
-    browser, _context = fake_playwright(monkeypatch, page)
+def test_no_links_after_manual_age_gate_means_no_urls(monkeypatch):
+    page = FakePage(hrefs=[], timeout=True)
+    browser, _context, _chromium = fake_playwright(monkeypatch, page)
     config = DiscoveryConfig(max_results=1, max_scan=1, discovery_urls=("https://www.pornhub.com/video?o=mr",))
-    result = discover_with_chromium(config, age_confirm=lambda _prompt: True)
-    assert result == ["https://www.pornhub.com/view_video.php?viewkey=video1"]
+    with pytest.raises(SourceRejected, match="confirm it manually"):
+        discover_with_chromium(config)
     assert browser.closed is True
-
-
-def test_declining_age_gate_submits_no_urls(monkeypatch):
-    page = FakePage({
-        "body": "Age verification: 18 or older",
-        "controls": [{"index": 0, "label": "I am over 18 - enter"}],
-    })
-    fake_playwright(monkeypatch, page)
-    config = DiscoveryConfig(max_results=1, max_scan=1, discovery_urls=("https://www.pornhub.com/video?o=mr",))
-    with pytest.raises(SourceRejected, match="declined"):
-        discover_with_chromium(config, age_confirm=lambda _prompt: False)
 
 
 def test_browser_route_blocks_images_and_media_but_continues_documents(monkeypatch):
     page = FakePage()
-    _browser, context = fake_playwright(monkeypatch, page)
+    _browser, context, _chromium = fake_playwright(monkeypatch, page)
     config = DiscoveryConfig(max_results=1, max_scan=1, discovery_urls=("https://www.pornhub.com/video?o=mr",))
-    discover_with_chromium(config, age_confirm=lambda _prompt: False)
+    discover_with_chromium(config)
 
     class FakeRoute:
         def __init__(self, resource_type):
@@ -195,13 +187,3 @@ def test_browser_route_blocks_images_and_media_but_continues_documents(monkeypat
     context.route_handler(document)
     assert image.aborted and media.aborted
     assert document.continued
-
-
-def test_age_gate_without_one_clear_confirmation_control_fails_closed(monkeypatch):
-    page = FakePage({"body": "You need to be 18 or older", "controls": []})
-    fake_playwright(monkeypatch, page)
-    prompts = []
-    config = DiscoveryConfig(max_results=1, max_scan=1, discovery_urls=("https://www.pornhub.com/video?o=mr",))
-    with pytest.raises(SourceRejected, match="no single safe confirmation"):
-        discover_with_chromium(config, age_confirm=lambda prompt: prompts.append(prompt) or True)
-    assert prompts == ["You need to be 18 or older"]
