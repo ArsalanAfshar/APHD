@@ -22,7 +22,9 @@ class MtprotoTransport:
     def _client(self) -> TelegramClient:
         return TelegramClient(StringSession(self.session), self.api_id, self.api_hash, request_retries=3, connection_retries=3)
 
-    def upload(self, path: Path, *, chat_id: int, caption: str) -> StoredMessage:
+    def upload(
+        self, path: Path, *, chat_id: int, caption: str, duration_seconds: int, width: int, height: int
+    ) -> StoredMessage:
         async def run() -> StoredMessage:
             client = self._client()
             await client.connect()
@@ -43,6 +45,10 @@ class MtprotoTransport:
                         str(path), file_size=path.stat().st_size, progress_callback=report_progress,
                     )
                     attributes, mime_type = utils.get_attributes(str(path), supports_streaming=True)
+                    attributes = [item for item in attributes if not isinstance(item, types.DocumentAttributeVideo)]
+                    attributes.append(types.DocumentAttributeVideo(
+                        duration=float(duration_seconds), w=width, h=height, supports_streaming=True,
+                    ))
                     media = types.InputMediaUploadedDocument(
                         file=uploaded_file, mime_type=mime_type, attributes=attributes,
                         force_file=False, spoiler=True,

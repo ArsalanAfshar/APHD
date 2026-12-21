@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
 from datetime import date, datetime, timezone
 import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -12,7 +16,13 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from processor.downloader import download_media
+from processor.downloader import (
+    DEFAULT_MAX_MEDIA_BYTES,
+    MAX_SOURCE_MEDIA_BYTES,
+    create_midpoint_thumbnail,
+    download_media,
+    probe_video,
+)
 from processor.ranking import rank_media
 from processor.source.pornhub import PornhubAdapter, SourceRejected
 from processor.source.discovery import (
@@ -29,7 +39,7 @@ from processor.transports.mtproto import MtprotoTransport
 from processor.verification import verify_file
 from processor.worker_client import WorkerClient
 
-GIB = 1024**3
+TELEGRAM_UPLOAD_LOCK = threading.Lock()
 
 
 def _creator_allowlist() -> set[str]:
@@ -54,12 +64,25 @@ def _transport():
     return MtprotoTransport()
 
 
-def process_one(url: str, *, adapter: PornhubAdapter, max_bytes: int, allowlist: set[str], format_selector: str, metadata=None) -> dict:
+def _valid_source_thumbnail(value: str) -> bool:
+    parsed = urlparse(value)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and not parsed.username and not parsed.password and (
+        host == "pornhub.com" or host.endswith(".pornhub.com") or
+        host == "phncdn.com" or host.endswith(".phncdn.com")
+    )
+
+
+def process_one(
+    url: str, *, adapter: PornhubAdapter, max_bytes: int, allowlist: set[str], format_selector: str,
+    metadata=None, source_max_bytes: int = MAX_SOURCE_MEDIA_BYTES, max_parallel_media: int = 1,
+) -> dict:
     metadata = metadata or adapter.inspect(url)
     if not _creator_allowed(metadata.creator_id, allowlist):
         raise SourceRejected(f"Creator {metadata.creator_id!r} is not in PH_AUTHORIZED_CREATOR_IDS")
     client = WorkerClient()
-    check = client.check(creator_id=metadata.creator_id, external_id=metadata.external_id, canonical_url=metadata.canonical_url, estimated_size=metadata.estimated_size,
+    initial_estimate = metadata.estimated_size if metadata.estimated_size and metadata.estimated_size <= max_bytes else None
+    check = client.check(creator_id=metadata.creator_id, external_id=metadata.external_id, canonical_url=metadata.canonical_url, estimated_size=initial_estimate,
                          view_count=metadata.raw.get("view_count"), published_at=metadata.published_at)
     if check.get("blocked"):
         print(json.dumps({"ok": True, "skipped": True, "reason": check.get("error")}))
@@ -78,14 +101,16 @@ def process_one(url: str, *, adapter: PornhubAdapter, max_bytes: int, allowlist:
     ingest_attempted = False
     uploader = None
     try:
-        if metadata.estimated_size and metadata.estimated_size > max_bytes:
-            raise ValueError(f"Advertised size {metadata.estimated_size} exceeds configured cap {max_bytes}")
         storage_channel = int(os.environ["STORAGE_CHANNEL_ID"])
         with tempfile.TemporaryDirectory(prefix="aphd-media-") as temp:
             directory = Path(temp)
-            file_path = download_media(metadata, directory, max_bytes=max_bytes, quality_format=format_selector)
-            print(f"stage=download_verified file_bytes={file_path.stat().st_size}", flush=True)
-            actual_size, digest = verify_file(file_path, max_bytes=max_bytes, expected_bytes=metadata.estimated_size)
+            file_path = download_media(
+                metadata, directory, max_bytes=max_bytes, quality_format=format_selector,
+                source_max_bytes=source_max_bytes, resource_multiplier=max_parallel_media,
+            )
+            video_info = probe_video(file_path)
+            print(f"stage=download_verified file_bytes={file_path.stat().st_size} quality={video_info.quality}", flush=True)
+            actual_size, digest = verify_file(file_path, max_bytes=max_bytes)
             digest_check = client.check(creator_id=metadata.creator_id, external_id=metadata.external_id,
                                         canonical_url=metadata.canonical_url, sha256=digest, estimated_size=actual_size,
                                         view_count=metadata.raw.get("view_count"), published_at=metadata.published_at)
@@ -99,10 +124,18 @@ def process_one(url: str, *, adapter: PornhubAdapter, max_bytes: int, allowlist:
                 return digest_check
             uploader = _transport()
             print(f"stage=archive_upload_start transport=mtproto file_bytes={actual_size}", flush=True)
-            stored = uploader.upload(file_path, chat_id=storage_channel, caption=metadata.title)
+            print("stage=archive_upload_waiting_for_slot", flush=True)
+            with TELEGRAM_UPLOAD_LOCK:
+                stored = uploader.upload(
+                    file_path, chat_id=storage_channel, caption=metadata.title,
+                    duration_seconds=video_info.duration_seconds, width=video_info.width, height=video_info.height,
+                )
             print(f"stage=archive_upload_complete message_id={stored.message_id} file_bytes={stored.reported_size}", flush=True)
             if stored.chat_id != storage_channel or stored.reported_size not in (None, actual_size):
                 raise RuntimeError("Uploaded Telegram message does not match requested storage channel/size")
+            thumbnail_url = metadata.raw.get("thumbnail")
+            if not isinstance(thumbnail_url, str) or not _valid_source_thumbnail(thumbnail_url):
+                thumbnail_url = None
             payload = {
                 "creator_id": metadata.creator_id,
                 "external_id": metadata.external_id,
@@ -110,10 +143,10 @@ def process_one(url: str, *, adapter: PornhubAdapter, max_bytes: int, allowlist:
                 "title": metadata.title,
                 "description": metadata.description,
                 "published_at": metadata.published_at,
-                "duration_seconds": metadata.duration_seconds,
-                "quality": metadata.quality,
-                "thumbnail_url": metadata.raw.get("thumbnail"),
-                "mime_type": metadata.mime_type,
+                "duration_seconds": video_info.duration_seconds,
+                "quality": video_info.quality,
+                "thumbnail_url": thumbnail_url,
+                "mime_type": video_info.mime_type,
                 "byte_size": actual_size,
                 "view_count": int(metadata.raw.get("view_count") or 0),
                 "sha256": digest,
@@ -130,6 +163,12 @@ def process_one(url: str, *, adapter: PornhubAdapter, max_bytes: int, allowlist:
                     "source_host": urlparse(metadata.canonical_url).hostname,
                 },
             }
+            if thumbnail_url is None:
+                thumbnail_path = create_midpoint_thumbnail(
+                    file_path, directory / "midpoint-thumbnail.jpg",
+                    duration_seconds=video_info.duration_seconds,
+                )
+                payload["thumbnail_image_b64"] = base64.b64encode(thumbnail_path.read_bytes()).decode("ascii")
             # Once an ingest request is sent, a timeout is ambiguous: the Worker may have committed it.
             # Retain the private archive message on ambiguity rather than break a committed D1 reference.
             ingest_attempted = True
@@ -176,7 +215,12 @@ def _metadata_payload(metadata) -> dict:
 
 
 def _format_selector() -> str:
-    return "bestvideo[height<=720][height>=360]+bestaudio/best[height<=720][height>=360]"
+    return (
+        "bestvideo[height<=720][height>480]+bestaudio/best[height<=720][height>480]/"
+        "bestvideo[height<=480][height>360]+bestaudio/best[height<=480][height>360]/"
+        "bestvideo[height<=360][height>=360]+bestaudio/best[height<=360][height>=360]/"
+        "bestvideo[height>=360]+bestaudio/best[height>=360]"
+    )
 
 
 def _queued_candidate_skip_reason(metadata) -> str | None:
@@ -203,11 +247,13 @@ def _queued_candidate_skip_reason(metadata) -> str | None:
     age_days = (datetime.now(timezone.utc).date() - published).days
     if age_days < 0 or age_days > MAX_AGE_DAYS_DEFAULT:
         return "outside_recency_window"
-    if not any(
-        isinstance(item, dict) and isinstance(item.get("height"), (int, float))
-        and MIN_HEIGHT <= int(item["height"]) <= MAX_HEIGHT
-        for item in (info.get("formats") or [])
-    ):
+    available_heights = [
+        int(item["height"]) for item in (info.get("formats") or [])
+        if isinstance(item, dict) and isinstance(item.get("height"), (int, float))
+    ]
+    has_supported_quality = any(MIN_HEIGHT <= height <= MAX_HEIGHT for height in available_heights)
+    has_transcodable_source = any(height > MAX_HEIGHT for height in available_heights)
+    if not has_supported_quality and not has_transcodable_source:
         return "no_supported_quality"
     return None
 
@@ -262,92 +308,141 @@ def _run_local_discovery(*, submit: bool) -> int:
     return 0
 
 
+def _process_claimed_candidate(
+    candidate: dict, *, url_candidate: bool, client: WorkerClient, max_bytes: int,
+    allowlist: set[str], source_max_bytes: int, max_parallel_media: int,
+) -> str:
+    candidate_id = int(candidate["id"])
+    try:
+        adapter = PornhubAdapter()
+        if url_candidate:
+            metadata = adapter.inspect(str(candidate["canonical_url"]))
+            if not _creator_allowed(metadata.creator_id, allowlist):
+                client.complete_discovery_url(candidate_id, outcome="rejected", reason="creator_not_allowlisted")
+                return "rejected"
+            skip_reason = _queued_candidate_skip_reason(metadata)
+            if skip_reason:
+                client.complete_discovery_url(candidate_id, outcome="rejected", reason=skip_reason)
+                print(f"candidate_skipped={candidate_id}:{skip_reason}", file=sys.stderr)
+                return "rejected"
+        else:
+            creator_id = str(candidate["creator_id"])
+            if not _creator_allowed(creator_id, allowlist):
+                client.complete_candidate(candidate_id)
+                print(f"candidate_skipped={candidate_id}:creator_not_allowlisted", file=sys.stderr)
+                return "rejected"
+            metadata = adapter.inspect(str(candidate["canonical_url"]))
+            if metadata.creator_id != creator_id or metadata.external_id != str(candidate["external_id"]):
+                raise SourceRejected("Candidate URL resolved to a different creator or media id")
+
+        result = process_one(
+            metadata.canonical_url, adapter=adapter, max_bytes=max_bytes,
+            allowlist=allowlist, format_selector=_format_selector(), metadata=metadata,
+            source_max_bytes=source_max_bytes, max_parallel_media=max_parallel_media,
+        )
+        if result.get("duplicate"):
+            outcome = "duplicate"
+        elif result.get("skipped") or result.get("blocked"):
+            outcome = "rejected"
+        else:
+            outcome = "qualified"
+        if url_candidate:
+            client.complete_discovery_url(candidate_id, outcome=outcome, reason=result.get("error"))
+        else:
+            client.complete_candidate(candidate_id)
+        return outcome
+    except Exception as error:
+        print(f"candidate_failed={candidate_id}:{type(error).__name__}: {error}", file=sys.stderr)
+        try:
+            if url_candidate:
+                client.fail_discovery_url(candidate_id, f"{type(error).__name__}: {error}")
+            else:
+                client.fail_candidate(candidate_id, f"{type(error).__name__}: {error}")
+        except Exception as state_error:
+            print(f"candidate_state_update_warning={type(state_error).__name__}", file=sys.stderr)
+        return "failed"
+
+
 def _run_queued_processing() -> int:
     allowlist = _creator_allowlist()
     if not allowlist:
         print("PH_AUTHORIZED_CREATOR_IDS must contain authorized Creator IDs", file=sys.stderr)
         return 2
     max_items, _ = _valid_limits()
-    max_bytes = int(os.environ.get("MAX_MEDIA_BYTES", str(GIB)))
-    if max_bytes <= 0 or max_bytes > GIB:
-        print("MAX_MEDIA_BYTES must be from 1 byte through 1 GiB on standard GitHub runners", file=sys.stderr)
+    try:
+        target_count = int(os.environ.get("TARGET_VIDEO_COUNT", str(max_items)))
+    except ValueError:
+        print("TARGET_VIDEO_COUNT must be an integer between 1 and 100", file=sys.stderr)
+        return 2
+    if not 1 <= target_count <= 100:
+        print("TARGET_VIDEO_COUNT must be between 1 and 100", file=sys.stderr)
+        return 2
+    try:
+        parallelism = int(os.environ.get("MAX_PARALLEL_MEDIA", "2"))
+    except ValueError:
+        parallelism = 0
+    if parallelism not in (1, 2):
+        print("MAX_PARALLEL_MEDIA must be 1 or 2 on the standard GitHub runner", file=sys.stderr)
+        return 2
+    wait_for_target = os.environ.get("WAIT_FOR_TARGET", "false").lower() in {"1", "true", "yes", "on"}
+    configured_max_bytes = int(os.environ.get("MAX_MEDIA_BYTES", str(DEFAULT_MAX_MEDIA_BYTES)))
+    if configured_max_bytes <= 0:
+        print("MAX_MEDIA_BYTES must be positive", file=sys.stderr)
+        return 2
+    max_bytes = min(configured_max_bytes, DEFAULT_MAX_MEDIA_BYTES)
+    if configured_max_bytes > max_bytes:
+        print(f"MAX_MEDIA_BYTES clamped to the hard cap of {max_bytes} bytes", file=sys.stderr)
+    source_max_bytes = int(os.environ.get("MAX_SOURCE_MEDIA_BYTES", str(MAX_SOURCE_MEDIA_BYTES)))
+    if not 0 < source_max_bytes <= MAX_SOURCE_MEDIA_BYTES:
+        print(f"MAX_SOURCE_MEDIA_BYTES must be between 1 and {MAX_SOURCE_MEDIA_BYTES}", file=sys.stderr)
         return 2
     client = WorkerClient()
-    adapter = PornhubAdapter()
-    attempted = failures = skipped = 0
-    for _ in range(max_items):
-        try:
-            url_candidate = client.claim_discovery_url()
-            legacy_candidate = None if url_candidate else client.claim_candidate()
-        except Exception as error:
-            print(f"candidate_claim_failed={type(error).__name__}: {error}", file=sys.stderr)
-            return 1
-        candidate = url_candidate or legacy_candidate
-        if candidate is None:
-            break
-        candidate_id = int(candidate["id"])
-        attempted += 1
-
-        if url_candidate:
-            try:
-                metadata = adapter.inspect(str(url_candidate["canonical_url"]))
-                if not _creator_allowed(metadata.creator_id, allowlist):
-                    client.complete_discovery_url(candidate_id, outcome="rejected", reason="creator_not_allowlisted")
-                    skipped += 1
-                    print(f"candidate_skipped={candidate_id}:creator_not_allowlisted", file=sys.stderr)
-                    continue
-                skip_reason = _queued_candidate_skip_reason(metadata)
-                if skip_reason:
-                    client.complete_discovery_url(candidate_id, outcome="rejected", reason=skip_reason)
-                    skipped += 1
-                    print(f"candidate_skipped={candidate_id}:{skip_reason}", file=sys.stderr)
-                    continue
-                result = process_one(
-                    metadata.canonical_url, adapter=adapter, max_bytes=max_bytes,
-                    allowlist=allowlist, format_selector=_format_selector(), metadata=metadata,
-                )
-                if result.get("skipped") or result.get("duplicate") or result.get("blocked"):
-                    skipped += 1
-                result_outcome = "duplicate" if result.get("duplicate") else (
-                    "rejected" if result.get("skipped") or result.get("blocked") else "qualified"
-                )
-                client.complete_discovery_url(candidate_id, outcome=result_outcome, reason=result.get("error"))
-            except Exception as error:
-                failures += 1
-                print(f"candidate_failed={candidate_id}:{type(error).__name__}: {error}", file=sys.stderr)
+    attempted = failed = skipped = qualified = 0
+    attempt_limit = max_items if not wait_for_target else target_count * 1000
+    print(f"processor_plan target={target_count} parallel={parallelism} ffmpeg_threads_per_video=2", flush=True)
+    with ThreadPoolExecutor(max_workers=parallelism, thread_name_prefix="aphd-media") as pool:
+        while qualified < target_count and attempted < attempt_limit:
+            slots = min(parallelism, target_count - qualified, attempt_limit - attempted)
+            claimed: list[tuple[dict, bool]] = []
+            for _ in range(slots):
                 try:
-                    client.fail_discovery_url(candidate_id, f"{type(error).__name__}: {error}")
-                except Exception as state_error:
-                    print(f"candidate_state_update_warning={type(state_error).__name__}", file=sys.stderr)
-            continue
-
-        try:
-            creator_id = str(candidate["creator_id"])
-            if not _creator_allowed(creator_id, allowlist):
-                client.complete_candidate(candidate_id)
-                skipped += 1
-                print(f"candidate_skipped={candidate_id}:creator_not_allowlisted", file=sys.stderr)
-                continue
-            metadata = adapter.inspect(str(candidate["canonical_url"]))
-            if metadata.creator_id != creator_id or metadata.external_id != str(candidate["external_id"]):
-                raise SourceRejected("Candidate URL resolved to a different creator or media id")
-            result = process_one(
-                metadata.canonical_url, adapter=adapter, max_bytes=max_bytes,
-                allowlist=allowlist, format_selector=_format_selector(), metadata=metadata,
-            )
-            if result.get("skipped") or result.get("duplicate"):
-                skipped += 1
-            client.complete_candidate(candidate_id)
-        except Exception as error:
-            failures += 1
-            print(f"candidate_failed={candidate_id}:{type(error).__name__}: {error}", file=sys.stderr)
-            try:
-                client.fail_candidate(candidate_id, f"{type(error).__name__}: {error}")
-            except Exception as state_error:
-                print(f"candidate_state_update_warning={type(state_error).__name__}", file=sys.stderr)
-    print(json.dumps({"ok": failures == 0, "attempted": attempted, "skipped": skipped, "failed": failures}))
-    return 1 if failures else 0
-
+                    url_candidate = client.claim_discovery_url()
+                    legacy_candidate = None if url_candidate else client.claim_candidate()
+                except Exception as error:
+                    print(f"candidate_claim_failed={type(error).__name__}: {error}", file=sys.stderr)
+                    return 1
+                candidate = url_candidate or legacy_candidate
+                if candidate is None:
+                    break
+                claimed.append((candidate, url_candidate is not None))
+            if not claimed:
+                if wait_for_target and qualified < target_count:
+                    print(f"stage=queue_empty waiting_seconds=30 qualified={qualified}/{target_count}", flush=True)
+                    time.sleep(30)
+                    continue
+                break
+            attempted += len(claimed)
+            futures = [pool.submit(
+                _process_claimed_candidate, candidate, url_candidate=is_url,
+                client=client, max_bytes=max_bytes, allowlist=allowlist,
+                source_max_bytes=source_max_bytes, max_parallel_media=parallelism,
+            ) for candidate, is_url in claimed]
+            for future in futures:
+                outcome = future.result()
+                if outcome == "qualified":
+                    qualified += 1
+                elif outcome == "failed":
+                    failed += 1
+                else:
+                    skipped += 1
+                print(f"stage=candidate_result outcome={outcome} qualified={qualified}/{target_count}", flush=True)
+    reached_target = qualified >= target_count
+    print(json.dumps({
+        "ok": reached_target or (not wait_for_target and failed == 0),
+        "target": target_count, "qualified": qualified, "attempted": attempted,
+        "skipped": skipped, "failed": failed, "reached_target": reached_target,
+    }))
+    return 0 if reached_target or (not wait_for_target and failed == 0) else 1
 
 def main() -> int:
     commands = {"discover", "submit-discovery", "discover-browser", "submit-browser-discovery", "run"}

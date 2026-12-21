@@ -39,6 +39,23 @@ export async function telegramCall<T>(env: Env, method: string, payload: Record<
   return data.result as T;
 }
 
+export async function sendPhoto(env: Env, chatId: number | string, photo: Blob) {
+  const form = new FormData();
+  form.set('chat_id', String(chatId));
+  form.set('photo', photo, 'thumbnail.jpg');
+  let response: Response;
+  try {
+    response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendPhoto`, { method: 'POST', body: form });
+  } catch {
+    throw new TelegramError('Telegram photo upload failed; request URL redacted');
+  }
+  let data: TelegramResponse<{ message_id: number; photo: Array<{ file_id: string }> }>;
+  try { data = (await response.json()) as typeof data; }
+  catch { throw new TelegramError(`Telegram returned invalid JSON (${response.status})`, response.status); }
+  if (!response.ok || !data.ok) throw new TelegramError(data.description ?? `Telegram API error (${response.status})`, data.error_code ?? response.status, data.parameters?.retry_after);
+  return data.result!;
+}
+
 export async function sendVideo(env: Env, chatId: number | string, video: Blob, caption?: string) {
   const form = new FormData();
   form.set('chat_id', String(chatId));

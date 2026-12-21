@@ -17,6 +17,8 @@ class StoredMessage:
 class TelegramUploadTransport(Protocol):
     name: str
 
-    def upload(self, path: Path, *, chat_id: int, caption: str) -> StoredMessage: ...
+    def upload(
+        self, path: Path, *, chat_id: int, caption: str, duration_seconds: int, width: int, height: int
+    ) -> StoredMessage: ...
 
     def delete(self, message: StoredMessage) -> None: ...
