@@ -3,8 +3,6 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
-import yt_dlp
-
 from processor.source.cookies import cookiefile_from_env
 from processor.source.pornhub import MediaMetadata
 
@@ -21,6 +19,10 @@ def require_disk_space(work_dir: Path, input_bytes: int) -> int:
 
 
 def download_media(metadata: MediaMetadata, output_dir: Path, *, max_bytes: int, quality_format: str) -> Path:
+    try:
+        import yt_dlp
+    except ImportError as error:
+        raise RuntimeError("yt-dlp is required for metadata inspection and downloads") from error
     output_dir.mkdir(parents=True, exist_ok=True)
     estimated = metadata.estimated_size or max_bytes
     if estimated > max_bytes:

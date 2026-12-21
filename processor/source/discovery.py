@@ -6,8 +6,6 @@ import re
 from typing import Any, Callable, Iterable
 from urllib.parse import urlparse
 
-import yt_dlp
-
 from processor.source.cookies import cookiefile_from_env
 from processor.source.pornhub import (
     CHROME_IMPERSONATION,
@@ -76,7 +74,15 @@ def _video_url(entry: dict[str, Any]) -> str | None:
     return None
 
 
-def _listing_entries(url: str, limit: int, ydl_factory: Callable[..., Any]) -> Iterable[dict[str, Any]]:
+def _listing_entries(
+    url: str,
+    limit: int,
+    ydl_factory: Callable[..., Any] | None = None,
+) -> Iterable[dict[str, Any]]:
+    if ydl_factory is None:
+        import yt_dlp
+
+        ydl_factory = yt_dlp.YoutubeDL
     options = {
         "quiet": True,
         "no_warnings": True,
@@ -110,7 +116,7 @@ def _listing_entries(url: str, limit: int, ydl_factory: Callable[..., Any]) -> I
 def discover_video_urls(
     config: DiscoveryConfig,
     *,
-    ydl_factory: Callable[..., Any] = yt_dlp.YoutubeDL,
+    ydl_factory: Callable[..., Any] | None = None,
 ) -> list[str]:
     """Discover a bounded number of video URLs from public listing pages only."""
     config.validate()
@@ -237,7 +243,7 @@ def find_popular_recent(
     config: DiscoveryConfig,
     *,
     now: datetime | None = None,
-    ydl_factory: Callable[..., Any] = yt_dlp.YoutubeDL,
+    ydl_factory: Callable[..., Any] | None = None,
 ) -> list[MediaMetadata]:
     """Discover listing URLs, enforce filters, and rank recent popular media."""
     config.validate()
