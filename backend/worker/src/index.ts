@@ -275,7 +275,7 @@ function validThumbnailUrl(raw: string | undefined): boolean {
 }
 interface DiscoveryCandidateInput {
   creator_id?: string; external_id?: string; canonical_url?: string;
-  view_count?: number; published_at?: string; estimated_size?: number;
+  view_count?: number; published_at?: string; estimated_size?: number | null;
 }
 const MAX_DISCOVERY_BATCH = 50;
 const MAX_DISCOVERY_ATTEMPTS = 5;
@@ -299,7 +299,7 @@ async function handleDiscoverySubmit(request: Request, env: Env): Promise<Respon
     if (!item || typeof item !== 'object' || !item.creator_id || item.creator_id.length > 128 ||
         !item.external_id || item.external_id.length > 200 || !item.canonical_url || item.canonical_url.length > 2048 ||
         !validPornhubUrl(item.canonical_url) || !validPopularity(item.view_count, item.published_at) ||
-        (item.estimated_size !== undefined && (!Number.isSafeInteger(item.estimated_size) || item.estimated_size <= 0))) {
+        (item.estimated_size != null && (!Number.isSafeInteger(item.estimated_size) || item.estimated_size <= 0))) {
       return json({ error: 'invalid_candidate' }, 400);
     }
   }
@@ -425,14 +425,14 @@ async function handleDiscoveryUrlResult(request: Request, env: Env, outcome: 'co
 async function handleSourceCheck(request: Request, env: Env): Promise<Response> {
   const key = request.headers.get('X-Processor-Key') ?? '';
   if (!env.PROCESSOR_API_KEY || !constantTimeEqual(key, env.PROCESSOR_API_KEY)) return json({ error: 'unauthorized' }, 401);
-  let input: { creator_id?: string; external_id?: string; canonical_url?: string; sha256?: string; estimated_size?: number; view_count?: number; published_at?: string };
+  let input: { creator_id?: string; external_id?: string; canonical_url?: string; sha256?: string; estimated_size?: number | null; view_count?: number; published_at?: string };
   try { input = await request.json() as typeof input; } catch { return json({ error: 'invalid_json' }, 400); }
   if (!input.creator_id || !input.external_id || !input.canonical_url || !validPornhubUrl(input.canonical_url)) return json({ error: 'invalid_metadata' }, 400);
   if (!validPopularity(input.view_count, input.published_at)) return json({ error: 'popularity_or_recency_filter_failed' }, 422);
   const source = await env.DB.prepare("SELECT id FROM sources WHERE adapter_key='pornhub' AND creator_id IN (?, '*') AND enabled=1 AND redistribution_confirmed=1 ORDER BY CASE WHEN creator_id=? THEN 0 ELSE 1 END LIMIT 1")
     .bind(input.creator_id, input.creator_id).first<{ id: number }>();
   if (!source) return json({ error: 'source_not_authorized' }, 403);
-  if (input.estimated_size !== undefined && (!Number.isSafeInteger(input.estimated_size) || input.estimated_size <= 0)) return json({ error: 'invalid_size' }, 400);
+  if (input.estimated_size != null && (!Number.isSafeInteger(input.estimated_size) || input.estimated_size <= 0)) return json({ error: 'invalid_size' }, 400);
   const cap = await setting(env, 'max_media_bytes', 1073741824);
   if (input.estimated_size && input.estimated_size > cap) return json({ error: 'media_too_large', max_bytes: cap }, 413);
   if (input.sha256 && !/^[a-f0-9]{64}$/i.test(input.sha256)) return json({ error: 'invalid_sha256' }, 400);

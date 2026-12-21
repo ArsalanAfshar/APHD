@@ -11,9 +11,19 @@ class WorkerClient:
         self.api_key = api_key or os.environ["PROCESSOR_API_KEY"]
 
     def check(self, *, creator_id: str, external_id: str, canonical_url: str, sha256: str | None = None, estimated_size: int | None = None, view_count: int | None = None, published_at: str | None = None) -> dict:
+        payload = {
+            "creator_id": creator_id,
+            "external_id": external_id,
+            "canonical_url": canonical_url,
+            "sha256": sha256,
+            "view_count": view_count,
+            "published_at": published_at,
+        }
+        if type(estimated_size) is int and 0 < estimated_size <= 2**53 - 1:
+            payload["estimated_size"] = estimated_size
         response = requests.post(
             f"{self.base_url}/internal/media/check",
-            json={"creator_id": creator_id, "external_id": external_id, "canonical_url": canonical_url, "sha256": sha256, "estimated_size": estimated_size, "view_count": view_count, "published_at": published_at},
+            json=payload,
             headers={"X-Processor-Key": self.api_key},
             timeout=20,
         )

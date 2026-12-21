@@ -14,6 +14,41 @@ class FakeResponse:
         return self.payload
 
 
+def test_source_check_omits_unknown_estimated_size(monkeypatch):
+    monkeypatch.setenv("WORKER_BASE_URL", "https://worker.example")
+    monkeypatch.setenv("PROCESSOR_API_KEY", "key")
+    captured = {}
+
+    def fake_post(url, **kwargs):
+        captured.update(url=url, **kwargs)
+        return FakeResponse({"authorized": True})
+
+    monkeypatch.setattr("processor.worker_client.requests.post", fake_post)
+    WorkerClient().check(
+        creator_id="creator", external_id="v1",
+        canonical_url="https://www.pornhub.com/view_video.php?viewkey=v1",
+        estimated_size=None, view_count=50000, published_at="20261220",
+    )
+    assert captured["url"] == "https://worker.example/internal/media/check"
+    assert "estimated_size" not in captured["json"]
+
+
+def test_source_check_includes_valid_estimated_size(monkeypatch):
+    monkeypatch.setenv("WORKER_BASE_URL", "https://worker.example")
+    monkeypatch.setenv("PROCESSOR_API_KEY", "key")
+    captured = {}
+    monkeypatch.setattr(
+        "processor.worker_client.requests.post",
+        lambda url, **kwargs: (captured.update(url=url, **kwargs) or FakeResponse({"authorized": True})),
+    )
+    WorkerClient().check(
+        creator_id="creator", external_id="v1",
+        canonical_url="https://www.pornhub.com/view_video.php?viewkey=v1",
+        estimated_size=12345, view_count=50000, published_at="20261220",
+    )
+    assert captured["json"]["estimated_size"] == 12345
+
+
 def test_submit_discovery_posts_only_bounded_candidate_manifest(monkeypatch):
     monkeypatch.setenv("WORKER_BASE_URL", "https://worker.example")
     monkeypatch.setenv("PROCESSOR_API_KEY", "key")
