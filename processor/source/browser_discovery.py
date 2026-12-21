@@ -20,6 +20,10 @@ AGE_ACTION = re.compile(
     r"18\s*\+|over\s+18|legal\s+age)",
     re.IGNORECASE,
 )
+AGE_CONTROL_SELECTOR = (
+    "button, a, input[type=button], input[type=submit], input[type=checkbox], "
+    "[role=button], [onclick], [tabindex]"
+)
 
 
 def default_browser_profile_dir() -> Path:
@@ -50,33 +54,44 @@ def _confirm_age_in_private_dialog(prompt: str) -> bool:
     return result == 6  # IDYES
 
 
-def _inspect_age_gate(page) -> tuple[bool, list[tuple[int, str]], str]:
-    state = page.evaluate("""() => {
+def _inspect_age_gate(page) -> tuple[bool, list[tuple[int, int, str]], str]:
+    """Find the age notice and its explicit action across the page's frames."""
+    script = f"""() => {{
       const body = document.body?.innerText || '';
-      const selectors = 'button, a, input[type=button], input[type=submit], [role=button]';
-      const controls = [...document.querySelectorAll(selectors)].filter(el => {
+      const selectors = {AGE_CONTROL_SELECTOR!r};
+      const controls = [...document.querySelectorAll(selectors)].map((el, index) => {{
         const style = getComputedStyle(el), rect = el.getBoundingClientRect();
-        return style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0;
-      }).map((el, index) => ({index, label: (el.innerText || el.value || el.getAttribute('aria-label') || '').trim()}));
-      return {body, controls};
-    }""")
-    if not isinstance(state, dict):
-        return False, [], ""
-    body = str(state.get("body", ""))
-    marker = AGE_MARKER.search(body)
-    if not marker:
-        return False, [], ""
-    sentences = re.split(r"(?<=[.!?])\s+|[\r\n]+", body)
-    gate_message = next((sentence.strip() for sentence in sentences if AGE_MARKER.search(sentence)), marker.group(0))
-    actions: list[tuple[int, str]] = []
-    for item in state.get("controls", []):
-        if not isinstance(item, dict):
+        if (style.visibility === 'hidden' || style.display === 'none' || rect.width <= 0 || rect.height <= 0) return null;
+        const labels = el.labels ? [...el.labels].map(label => label.innerText || '').join(' ') : '';
+        const text = [el.innerText, el.value, el.getAttribute('aria-label'), el.getAttribute('title'), labels,
+          el.getAttribute('name'), el.id, el.getAttribute('data-testid')].filter(Boolean).join(' ').trim();
+        return {{index, label: text}};
+      }}).filter(Boolean);
+      return {{body, controls}};
+    }}"""
+    frames = list(getattr(page, "frames", [page])) or [page]
+    gate_message = ""
+    actions: list[tuple[int, int, str]] = []
+    for frame_index, frame in enumerate(frames):
+        try:
+            state = frame.evaluate(script)
+        except Exception:
             continue
-        label = str(item.get("label", ""))
-        index = item.get("index")
-        if isinstance(index, int) and AGE_ACTION.search(label):
-            actions.append((index, label))
-    return True, actions, gate_message
+        if not isinstance(state, dict):
+            continue
+        body = str(state.get("body", ""))
+        marker = AGE_MARKER.search(body)
+        if marker and not gate_message:
+            sentences = re.split(r"(?<=[.!?])\s+|[\r\n]+", body)
+            gate_message = next((sentence.strip() for sentence in sentences if AGE_MARKER.search(sentence)), marker.group(0))
+        for item in state.get("controls", []):
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("label", ""))
+            index = item.get("index")
+            if isinstance(index, int) and AGE_ACTION.search(label):
+                actions.append((frame_index, index, label))
+    return bool(gate_message), actions, gate_message
 
 
 def _block_visual_media(route) -> None:
@@ -141,12 +156,12 @@ def discover_with_chromium(
 
                 gate_detected, actions, gate_message = _inspect_age_gate(page)
                 if gate_detected:
-                    if len(actions) != 1:
-                        raise SourceRejected("Age confirmation detected, but no single safe confirmation button was identified; nothing was clicked or submitted")
                     if not confirm(gate_message):
                         raise SourceRejected("Age confirmation declined; no URLs were submitted")
-                    control_index, _label = actions[0]
-                    controls = page.locator("button, a, input[type=button], input[type=submit], [role=button]")
+                    if len(actions) != 1:
+                        raise SourceRejected("Age confirmation was shown, but no single safe confirmation control was identified; nothing was clicked or submitted")
+                    frame_index, control_index, _label = actions[0]
+                    controls = page.frames[frame_index].locator(AGE_CONTROL_SELECTOR)
                     controls.nth(control_index).click(timeout=10_000)
                     try:
                         page.wait_for_function(
