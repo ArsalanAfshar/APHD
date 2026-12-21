@@ -9,7 +9,13 @@ from urllib.parse import urlparse
 import yt_dlp
 
 from processor.source.cookies import cookiefile_from_env
-from processor.source.pornhub import MediaMetadata, PornhubAdapter, SourceRejected, validate_pornhub_url
+from processor.source.pornhub import (
+    CHROME_IMPERSONATION,
+    MediaMetadata,
+    PornhubAdapter,
+    SourceRejected,
+    validate_pornhub_url,
+)
 
 MIN_VIEWS_DEFAULT = 50_000
 MAX_AGE_DAYS_DEFAULT = 30
@@ -19,6 +25,7 @@ MAX_SCAN_DEFAULT = 250
 MAX_SCAN_HARD_LIMIT = 250
 MIN_HEIGHT = 360
 MAX_HEIGHT = 720
+MAX_CONSECUTIVE_TRANSPORT_FAILURES = 3
 DEFAULT_DISCOVERY_URLS = (
     "https://www.pornhub.com/video?o=mr",  # newest uploads
     "https://www.pornhub.com/video?o=mv",  # most viewed
@@ -79,6 +86,7 @@ def _listing_entries(url: str, limit: int, ydl_factory: Callable[..., Any]) -> I
         "playlistend": limit,
         "socket_timeout": 30,
         "retries": 1,
+        "impersonate": CHROME_IMPERSONATION,
         "ignoreerrors": False,
         "cookiefile": cookiefile_from_env(),
         "cookiesfrombrowser": None,
@@ -139,27 +147,55 @@ def _published_date(value: str | None) -> date | None:
         return None
 
 
+def _is_transport_failure(error: Exception) -> bool:
+    message = str(error).lower()
+    return any(marker in message for marker in (
+        "curl: (56)",
+        "connection closed abruptly",
+        "transporterror",
+    ))
+
+
 def find_popular_recent_from_urls(
     adapter: PornhubAdapter,
     urls: Iterable[str],
     config: DiscoveryConfig,
     *,
     now: datetime | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> list[MediaMetadata]:
     """Inspect an already-discovered bounded URL set and enforce all media filters."""
     config.validate()
     today = (now or datetime.now(timezone.utc)).date()
     inspected: dict[str, MediaMetadata] = {}
     inspection_failures = 0
+    consecutive_transport_failures = 0
     last_error: Exception | None = None
     bounded_urls = list(urls)[: config.max_scan]
-    for url in bounded_urls:
+    for index, url in enumerate(bounded_urls, start=1):
         try:
             metadata = adapter.inspect(url)
         except Exception as error:
             inspection_failures += 1
             last_error = error
+            if _is_transport_failure(error):
+                consecutive_transport_failures += 1
+                if consecutive_transport_failures >= MAX_CONSECUTIVE_TRANSPORT_FAILURES:
+                    if progress:
+                        progress(index, len(bounded_urls))
+                    raise SourceRejected(
+                        f"Stopped after {consecutive_transport_failures} consecutive connection failures while "
+                        f"checking {index}/{len(bounded_urls)} videos (last error: {type(error).__name__}: {error}). "
+                        "No candidates were submitted; check the local network/session and retry later."
+                    ) from error
+            else:
+                consecutive_transport_failures = 0
+            if progress and (index % 10 == 0 or index == len(bounded_urls)):
+                progress(index, len(bounded_urls))
             continue
+        consecutive_transport_failures = 0
+        if progress and (index % 10 == 0 or index == len(bounded_urls)):
+            progress(index, len(bounded_urls))
         if metadata.external_id in inspected:
             continue
         info = metadata.raw

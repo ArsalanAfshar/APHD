@@ -28,6 +28,7 @@ def test_adapter_uses_optional_cookie_file_without_browser_autodetection(monkeyp
     adapter = PornhubAdapter()
     assert adapter.options["cookiefile"] == str(cookie_file)
     assert adapter.options["cookiesfrombrowser"] is None
+    assert str(adapter.options["impersonate"]) == "chrome"
 
 
 def test_requires_stable_creator_id_and_pornhub_extractor():
