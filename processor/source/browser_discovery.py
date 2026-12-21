@@ -1,14 +1,29 @@
 from __future__ import annotations
 
+import ctypes
 import os
+import re
 from pathlib import Path
+from typing import Callable
 from urllib.parse import urljoin
 
 from processor.source.discovery import DiscoveryConfig, _video_url
 from processor.source.pornhub import SourceRejected
 
+AGE_MARKER = re.compile(
+    r"(?:18\s*\+|18\s+or\s+older|over\s+18|18\s+years?\s+old|age\s+verification|age\s+confirmation|"
+    r"verify\s+your\s+age|confirm\s+your\s+age|must\s+be\s+(?:at\s+least\s+)?18|are\s+you\s+18)",
+    re.IGNORECASE,
+)
+AGE_ACTION = re.compile(
+    r"(?:\bi\s+am\b|\bi'm\b|\byes\b|\benter\b|\bcontinue\b|\bconfirm\b|\bagree\b|\baccept\b|"
+    r"18\s*\+|over\s+18|legal\s+age)",
+    re.IGNORECASE,
+)
+
 
 def default_browser_profile_dir() -> Path:
+    """Retained for compatibility; discovery no longer uses a persistent profile."""
     configured = os.environ.get("PH_BROWSER_PROFILE_DIR", "").strip()
     if configured:
         return Path(configured).expanduser()
@@ -17,13 +32,69 @@ def default_browser_profile_dir() -> Path:
     return base / "APHD" / "DiscoveryChromeProfile"
 
 
+def _confirm_age_in_private_dialog(prompt: str) -> bool:
+    """Show only the detected age-gate sentence in a local dialog, never the webpage."""
+    if os.name != "nt":
+        print("Age confirmation is required, but the private Windows confirmation dialog is unavailable.")
+        return False
+    message = (
+        f'The page age-confirmation message says: "{prompt[:280]}"\n\n'
+        "Continue only if you are legally an adult. The website stays hidden; only this dialog is shown."
+    )
+    result = ctypes.windll.user32.MessageBoxW(
+        None,
+        message,
+        "APHD URL discovery — age confirmation",
+        0x00000004 | 0x00000030 | 0x00000100,  # YES/NO, warning icon, default NO
+    )
+    return result == 6  # IDYES
+
+
+def _inspect_age_gate(page) -> tuple[bool, list[tuple[int, str]], str]:
+    state = page.evaluate("""() => {
+      const body = document.body?.innerText || '';
+      const selectors = 'button, a, input[type=button], input[type=submit], [role=button]';
+      const controls = [...document.querySelectorAll(selectors)].filter(el => {
+        const style = getComputedStyle(el), rect = el.getBoundingClientRect();
+        return style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0;
+      }).map((el, index) => ({index, label: (el.innerText || el.value || el.getAttribute('aria-label') || '').trim()}));
+      return {body, controls};
+    }""")
+    if not isinstance(state, dict):
+        return False, [], ""
+    body = str(state.get("body", ""))
+    marker = AGE_MARKER.search(body)
+    if not marker:
+        return False, [], ""
+    sentences = re.split(r"(?<=[.!?])\s+|[\r\n]+", body)
+    gate_message = next((sentence.strip() for sentence in sentences if AGE_MARKER.search(sentence)), marker.group(0))
+    actions: list[tuple[int, str]] = []
+    for item in state.get("controls", []):
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label", ""))
+        index = item.get("index")
+        if isinstance(index, int) and AGE_ACTION.search(label):
+            actions.append((index, label))
+    return True, actions, gate_message
+
+
+def _block_visual_media(route) -> None:
+    if route.request.resource_type in {"image", "media"}:
+        route.abort()
+    else:
+        route.continue_()
+
+
 def discover_with_chromium(
     config: DiscoveryConfig,
     *,
     profile_dir: Path | None = None,
     age_wait_seconds: int = 180,
+    age_confirm: Callable[[str], bool] | None = None,
 ) -> list[str]:
-    """Open real Chrome and return only listing URLs; metadata is left to GitHub Actions."""
+    """Collect only listing URLs in hidden Chrome; never expose page imagery on screen."""
+    del profile_dir  # No personal or persistent browser profile is used.
     config.validate()
     if not 1 <= age_wait_seconds <= 600:
         raise ValueError("CHROME_AGE_WAIT_SECONDS must be between 1 and 600")
@@ -33,26 +104,20 @@ def discover_with_chromium(
         from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
         from playwright.sync_api import sync_playwright
     except ImportError as error:
-        raise RuntimeError("Playwright is missing; install processor requirements first") from error
+        raise RuntimeError("Playwright is missing; use scripts\\discover-submit.cmd to install it") from error
 
-    profile = profile_dir or default_browser_profile_dir()
-    profile.mkdir(parents=True, exist_ok=True)
     seen: set[str] = set()
     urls: list[str] = []
-
+    confirm = age_confirm or _confirm_age_in_private_dialog
     with sync_playwright() as playwright:
         try:
-            context = playwright.chromium.launch_persistent_context(
-                user_data_dir=str(profile), channel="chrome", headless=False,
-                viewport={"width": 1280, "height": 900},
-            )
+            browser = playwright.chromium.launch(channel="chrome", headless=True)
         except PlaywrightError as error:
-            raise RuntimeError(
-                "Could not launch installed Google Chrome. Close any APHD discovery Chrome window and retry."
-            ) from error
-
+            raise RuntimeError("Could not start headless Google Chrome; install Chrome and retry") from error
+        context = browser.new_context(viewport={"width": 1280, "height": 900})
+        context.route("**/*", _block_visual_media)
         try:
-            page = context.pages[0] if context.pages else context.new_page()
+            page = context.new_page()
             per_listing_limit = max(1, (config.max_scan + len(config.discovery_urls) - 1) // len(config.discovery_urls))
             for listing_url in config.discovery_urls:
                 if len(urls) >= config.max_scan:
@@ -65,16 +130,31 @@ def discover_with_chromium(
                 if status is not None and status >= 400:
                     raise SourceRejected(f"Chrome received HTTP {status} from a listing page")
 
-                print("Chrome is open. If an age-confirmation prompt appears, confirm it in the browser.")
                 try:
                     page.wait_for_function(
-                        "document.querySelectorAll(\"a[href*='viewkey=']\").length > 0",
+                        "document.querySelectorAll(\"a[href*='viewkey=']\").length > 0 || "
+                        "(/(?:18\\s*\\+|18\\s+or\\s+older|over\\s+18|18\\s+years?\\s+old|age\\s+verification|age\\s+confirmation|verify\\s+your\\s+age|confirm\\s+your\\s+age|must\\s+be\\s+(?:at\\s+least\\s+)?18|are\\s+you\\s+18)/i.test(document.body?.innerText || ''))",
                         timeout=age_wait_seconds * 1000,
                     )
-                except PlaywrightTimeoutError as error:
-                    raise SourceRejected(
-                        f"No video links appeared after waiting {age_wait_seconds} seconds; no candidates were submitted"
-                    ) from error
+                except PlaywrightTimeoutError:
+                    pass
+
+                gate_detected, actions, gate_message = _inspect_age_gate(page)
+                if gate_detected:
+                    if len(actions) != 1:
+                        raise SourceRejected("Age confirmation detected, but no single safe confirmation button was identified; nothing was clicked or submitted")
+                    if not confirm(gate_message):
+                        raise SourceRejected("Age confirmation declined; no URLs were submitted")
+                    control_index, _label = actions[0]
+                    controls = page.locator("button, a, input[type=button], input[type=submit], [role=button]")
+                    controls.nth(control_index).click(timeout=10_000)
+                    try:
+                        page.wait_for_function(
+                            "document.querySelectorAll(\"a[href*='viewkey=']\").length > 0",
+                            timeout=age_wait_seconds * 1000,
+                        )
+                    except PlaywrightTimeoutError as error:
+                        raise SourceRejected("Age confirmation was accepted, but no listing links appeared; no URLs were submitted") from error
 
                 raw_hrefs = page.locator('a[href*="viewkey="]').evaluate_all(
                     "elements => elements.map(element => element.getAttribute('href'))"
@@ -95,5 +175,6 @@ def discover_with_chromium(
                 raise SourceRejected("Chrome loaded the configured pages but found no Pornhub video links")
         finally:
             context.close()
+            browser.close()
 
     return urls

@@ -227,7 +227,7 @@ def _run_local_discovery(*, submit: bool) -> int:
     if not allowlist:
         print("PH_AUTHORIZED_CREATOR_IDS must contain authorized Creator IDs", file=sys.stderr)
         return 2
-    batch_size = int(os.environ.get("DISCOVERY_BATCH_SIZE", "100"))
+    batch_size = int(os.environ.get("DISCOVERY_BATCH_SIZE", "200"))
     _, max_scan = _valid_limits()
     if not 1 <= batch_size <= 200 or batch_size > max_scan:
         print("DISCOVERY_BATCH_SIZE must be between 1 and min(200, MAX_DISCOVERY_SCAN)", file=sys.stderr)

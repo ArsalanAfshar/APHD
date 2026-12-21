@@ -23,7 +23,9 @@ def run_browser_discovery(*, submit: bool) -> int:
     from processor.source.browser_discovery import discover_with_chromium
 
     try:
-        batch_size = int(os.environ.get("DISCOVERY_BATCH_SIZE", "100"))
+        if submit and (not os.environ.get("WORKER_BASE_URL") or not os.environ.get("PROCESSOR_API_KEY")):
+            raise ValueError("Set WORKER_BASE_URL and PROCESSOR_API_KEY in the local .env file before submitting")
+        batch_size = int(os.environ.get("DISCOVERY_BATCH_SIZE", "200"))
         if not 1 <= batch_size <= 200:
             raise ValueError("DISCOVERY_BATCH_SIZE must be between 1 and 200")
         config = DiscoveryConfig(max_results=batch_size, max_scan=batch_size, discovery_urls=_discovery_urls())
