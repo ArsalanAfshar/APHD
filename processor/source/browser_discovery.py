@@ -120,8 +120,8 @@ def discover_with_chromium(
                     listing_candidates.append(page_urls)
 
             # Interleave listings instead of exhausting one list first. This preserves
-            # sort/page diversity while allowing duplicates to be skipped and the batch
-            # to fill up to its 200-URL cap.
+            # sort/page diversity while allowing duplicates to be skipped and the raw
+            # scan to fill up to the configured discovery cap.
             seen: set[str] = set()
             for offset in range(max((len(items) for items in listing_candidates), default=0)):
                 for items in listing_candidates:

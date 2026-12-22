@@ -33,6 +33,8 @@ from processor.source.discovery import (
     MAX_HEIGHT,
     MIN_HEIGHT,
     MIN_VIEWS_DEFAULT,
+    MAX_SCAN_DEFAULT,
+    MAX_SCAN_HARD_LIMIT,
     find_popular_recent,
 )
 from processor.transports.base import StoredMessage
@@ -250,11 +252,11 @@ def _queued_candidate_skip_reason(metadata) -> str | None:
 
 def _valid_limits() -> tuple[int, int]:
     max_items = int(os.environ.get("MAX_ITEMS_PER_RUN", "10"))
-    max_scan = int(os.environ.get("MAX_DISCOVERY_SCAN", "250"))
+    max_scan = int(os.environ.get("MAX_DISCOVERY_SCAN", str(MAX_SCAN_DEFAULT)))
     if not 1 <= max_items <= 20:
         raise ValueError("MAX_ITEMS_PER_RUN must be between 1 and 20")
-    if not max_items <= max_scan <= 250:
-        raise ValueError("MAX_DISCOVERY_SCAN must be between MAX_ITEMS_PER_RUN and 250")
+    if not max_items <= max_scan <= MAX_SCAN_HARD_LIMIT:
+        raise ValueError(f"MAX_DISCOVERY_SCAN must be between MAX_ITEMS_PER_RUN and {MAX_SCAN_HARD_LIMIT}")
     return max_items, max_scan
 
 

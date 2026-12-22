@@ -40,7 +40,7 @@ def test_default_discovery_spans_multiple_sorts_and_pages():
     assert {"mr", "mv", "tr", "cm", "ht", "lg"}.issubset({
         url.split("o=", 1)[1].split("&", 1)[0] for url in DEFAULT_DISCOVERY_URLS
     })
-    assert {"1", "2", "3", "4", "5"}.issubset({
+    assert {str(page) for page in range(1, 11)}.issubset({
         url.split("page=", 1)[1] for url in DEFAULT_DISCOVERY_URLS
     })
 
@@ -128,9 +128,25 @@ def test_popular_recent_filters_then_ranks_candidates():
 
 
 def test_url_discovery_batch_allows_200_and_rejects_more():
-    DiscoveryConfig(max_results=200, max_scan=200).validate()
+    DiscoveryConfig(max_results=200, max_scan=1200).validate()
     with pytest.raises(ValueError):
         DiscoveryConfig(max_results=201, max_scan=250).validate()
+
+
+def test_local_discovery_can_filter_to_an_authorized_creator():
+    url = "https://www.pornhub.com/view_video.php?viewkey=eligible"
+    info = {
+        url: {
+            "id": "eligible", "title": "Eligible", "view_count": 75_000,
+            "upload_date": "20260625", "formats": [{"height": 720}],
+        }
+    }
+    config = DiscoveryConfig(max_results=1, max_scan=1, discovery_urls=("https://www.pornhub.com/video?o=mr",))
+    result = find_popular_recent_from_urls(
+        FakeAdapter(info), [url], config,
+        now=datetime(2026, 6, 30, tzinfo=timezone.utc), creator_allowlist={"other-creator"},
+    )
+    assert result == []
 
 
 def test_repeated_connection_closures_stop_before_scanning_every_candidate():
