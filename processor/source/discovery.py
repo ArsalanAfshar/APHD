@@ -27,7 +27,7 @@ MAX_CONSECUTIVE_TRANSPORT_FAILURES = 3
 _DISCOVERY_SORTS = ("mr", "mv", "tr", "cm", "ht", "lg")
 DEFAULT_DISCOVERY_URLS = tuple(
     f"https://www.pornhub.com/video?o={sort}&page={page}"
-    for page in (1, 2, 3)
+    for page in (1, 2, 3, 4, 5)
     for sort in _DISCOVERY_SORTS
 )
 

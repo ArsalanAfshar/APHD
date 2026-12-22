@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       target_count:
-        description: Number of videos to prepare and enqueue for immediate publication (1-100)
+        description: Progress target only; the run drains the existing URL queue (1-100)
         required: true
         type: number
         default: 10
@@ -34,8 +34,6 @@ jobs:
       MAX_ITEMS_PER_RUN: ${{ vars.MAX_ITEMS_PER_RUN || '20' }}
       TARGET_VIDEO_COUNT: ${{ inputs.target_count }}
       WAIT_FOR_TARGET: 'true'
-      DISCOVERY_BATCH_SIZE: '200'
-      MAX_DISCOVERY_SCAN: '250'
       PROCESSOR_RUN_TIMEOUT_SECONDS: '20700'
       MAX_PARALLEL_MEDIA: '2'
       TELEGRAM_UPLOAD_PARTS_IN_FLIGHT: ${{ vars.TELEGRAM_UPLOAD_PARTS_IN_FLIGHT || '4' }}
@@ -91,10 +89,7 @@ jobs:
             echo "PORN_COOKIES_FILE=" >> "$GITHUB_ENV"
             echo "No Pornhub cookie secret configured; continuing without cookies."
           fi
-      - name: Discover and enqueue up to 200 URLs across public listings
-        continue-on-error: true
-        run: timeout --signal=TERM --kill-after=30s 60m python -m processor.cli submit-discovery
-      - name: Process queued videos until the queue is empty or the action budget expires
+      - name: Repair failed thumbnails and process locally discovered URLs
         run: python -m processor.cli run
       - name: Remove temporary processor files
         if: always()
