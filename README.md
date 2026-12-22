@@ -154,7 +154,11 @@ Secret webhook header توسط Worker بررسی می‌شود. توکن را د
 | `STORAGE_CHANNEL_ID` | شناسهٔ عددی کانال خصوصی |
 | `TELEGRAM_TEST_RECIPIENT_ID` | شناسهٔ عددی گیرندهٔ آزمایشی؛ گیرنده باید قبلاً ربات را `/start` کرده باشد |
 | `DISCOVERY_BATCH_SIZE` | محلی؛ اندازهٔ batch برای مسیر metadata discovery؛ پیش‌فرض ۵۰ و حداکثر ۲۰۰ |
-| `PORN_DISCOVERY_URLS` | محلی و اختیاری؛ listingهای HTTPS عمومی؛ خالی = صفحات پیش‌فرض |
+| `PORN_DISCOVERY_URLS` | محلی؛ listingهای مسیر discovery قدیمی؛ اجرای Chrome از ranking Creatorها استفاده می‌کند |
+| `PORN_CREATOR_RANKING_URLS` | محلی؛ leaderboardهای Creator؛ پیش‌فرض مرتب‌سازی بیشترین بازدید، صفحه‌های ۱ و ۲ |
+| `DISCOVERY_MAX_CREATORS` | محلی؛ سقف Creatorهای رتبه‌بالا؛ پیش‌فرض ۴۰ |
+| `DISCOVERY_URLS_PER_CREATOR` | محلی؛ سقف URL هر Creator در هر بسته؛ پیش‌فرض ۵ |
+| `DISCOVERY_CREATOR_LOOKAHEAD` | محلی؛ تعداد ویدیوی تازه بررسی‌شده از هر صفحه برای پرکردن سهمیه؛ پیش‌فرض ۲۰ |
 | `MIN_VIEWS` / `MAX_VIDEO_AGE_DAYS` | محلی؛ حداقل ۵۰٬۰۰۰ بازدید و حداکثر ۳۰ روز؛ قابل شل‌کردن نیست |
 | `MAX_DISCOVERY_SCAN` | محلی؛ سقف URLهای خام Chrome برای ارسال به صف؛ پیش‌فرض/حداکثر ارسالی ۲۰۰ (Worker سقف ۲۰۰ دارد) |
 | `PH_BROWSER_PROFILE_DIR` | محلی و اختیاری؛ مسیر پروفایل Chrome مخصوص APHD؛ پیش‌فرض زیر `%LOCALAPPDATA%` |
@@ -251,9 +255,9 @@ npx wrangler dev
 1. Chrome پایدار و Python 3.12 Launcher باید نصب باشند. فایل `.env.example` را به `.env` کپی کن و `WORKER_BASE_URL` و `PROCESSOR_API_KEY` را فقط در `.env` محلی خودت تنظیم کن؛ فایل حاوی کلید را منتشر یا ارسال نکن.
 2. روی `scripts\discover-submit.cmd` دوبار کلیک کن. اجرای اول به‌طور خودکار `.venv` را می‌سازد و وابستگی‌های لازم برای Chrome را نصب می‌کند؛ دفعات بعد مستقیم اجرا می‌شود.
 3. Chrome قابل‌مشاهده باز می‌شود تا اگر gate ۱۸+ آمد، آن را دستی در همان صفحه تأیید کنی. درخواست تصویر/ویدیو مسدود است و عکس، thumbnail، canvas و پس‌زمینه‌های تصویری با CSS مخفی می‌شوند؛ اگر لینک‌ها ظاهر نشدند، چیزی submit نمی‌شود.
-4. برنامه تا سقف `MAX_DISCOVERY_SCAN` (پیش‌فرض ۲۰۰) لینک‌های canonical را از چندین listing جمع می‌کند و بلافاصله همان URLهای خام را به صف Worker می‌فرستد؛ روی رایانهٔ محلی metadata بررسی نمی‌شود. Worker و پردازشگر بعداً فیلترهای پروژه، از جمله Creatorهای مجاز، بازدید، تازگی و کیفیت را اعمال می‌کنند.
+4. برنامه ابتدا حداکثر ۴۰ Creator را از leaderboard بیشترین بازدید (`PORN_CREATOR_RANKING_URLS`) می‌گیرد، از صفحهٔ تازه‌ترین ویدیوهایشان به‌صورت نوبتی حداکثر ۵ URL از هر Creator انتخاب می‌کند و URLهای ثبت‌شده در اجرای قبلی را از پایگاه SQLite محلی کنار می‌گذارد. پیش‌فرض تا ۲۰۰ URL خام را به Worker می‌فرستد؛ metadata محلی بررسی نمی‌شود و فیلترهای واجدشرایط‌بودن بعداً در پردازشگر اعمال می‌شوند. فایل state در `%LOCALAPPDATA%\APHD\discovery-state.sqlite3` می‌ماند و با حذفش فهرست تکراری‌های محلی پاک می‌شود.
 
-برای ارسال، در `.env` محلی `WORKER_BASE_URL` و `PROCESSOR_API_KEY` را تنظیم کن.
+برای ارسال، در `.env` محلی `WORKER_BASE_URL` و `PROCESSOR_API_KEY` را تنظیم کن. اگر مسیر leaderboard تغییر کرده یا در Chrome قابل‌خواندن نبود، URLهای درست را در `PORN_CREATOR_RANKING_URLS` بگذار.
 
 پس از ادغام تغییرات Worker، در پوشهٔ `backend/worker` migrationهای D1 را اعمال و Worker را deploy کن:
 
@@ -266,4 +270,4 @@ npx wrangler deploy
 
 ## وضعیت اعتبارسنجی
 
-آخرین اعتبارسنجی محلی این تغییر: ۵۱ تست Python و ۱۹ تست Worker موفق شدند؛ typecheck نیز موفق بود. اجرای واقعی Chrome روی Windows و کشف/ارسال زندهٔ URLها هنوز باید روی دستگاه کاربر آزمایش شود. این تست‌ها deploy واقعی D1/Worker، دسترسی زنده به Pornhub، یا انتقال/انتشار Telegram را تأیید نمی‌کنند.
+آخرین اعتبارسنجی محلی: ۶۷ تست Python موفق شدند و `compileall` موفق بود. اجرای واقعی Chrome روی Windows و بررسی زندهٔ markup صفحهٔ رتبه‌بندی Pornhub در این محیط انجام نشده؛ ابتدا preview محلی را اجرا و ترکیب Creatorها/URLها را بررسی کن. این تست‌ها deploy واقعی D1/Worker، دسترسی زنده به Pornhub، یا انتقال/انتشار Telegram را تأیید نمی‌کنند.

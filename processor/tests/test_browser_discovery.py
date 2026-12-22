@@ -7,9 +7,14 @@ from playwright import sync_api
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from processor.source.browser_discovery import (
+    DEFAULT_CREATOR_RANKING_URLS,
     VISUAL_MEDIA_HIDE_SCRIPT,
+    _ranking_profile_url,
     default_browser_profile_dir,
     discover_with_chromium,
+    load_submitted_urls,
+    record_submitted_urls,
+    select_diverse_creator_urls,
 )
 from processor.source.discovery import DiscoveryConfig
 from processor.source.pornhub import SourceRejected
@@ -180,6 +185,35 @@ def test_no_links_after_manual_age_gate_means_no_urls(monkeypatch):
     with pytest.raises(SourceRejected, match="confirm it manually"):
         discover_with_chromium(config)
     assert browser.closed is True
+
+
+def test_creator_ranking_defaults_to_most_viewed_pages():
+    assert all("/pornstars?o=mv&page=" in url for url in DEFAULT_CREATOR_RANKING_URLS)
+
+
+def test_ranking_profile_links_are_canonicalized_and_external_links_rejected():
+    assert _ranking_profile_url("/pornstar/creator-a?campaign=x", "https://www.pornhub.com/pornstars") == (
+        "https://www.pornhub.com/pornstar/creator-a"
+    )
+    assert _ranking_profile_url("https://example.com/pornstar/creator-a", "https://www.pornhub.com/pornstars") is None
+    assert _ranking_profile_url("/video?o=mr", "https://www.pornhub.com/pornstars") is None
+
+
+def test_creator_url_selection_is_round_robin_and_skips_previously_submitted():
+    selected = select_diverse_creator_urls(
+        [["a1", "a2", "a3"], ["b1", "b2", "b3"]],
+        previously_submitted={"a1", "b1"},
+        per_creator_limit=2,
+        total_limit=4,
+    )
+    assert selected == ["a2", "b2", "a3", "b3"]
+
+
+def test_discovery_state_persists_submitted_urls(tmp_path):
+    state = tmp_path / "state.sqlite3"
+    assert load_submitted_urls(state) == set()
+    record_submitted_urls(["url-a", "url-b", "url-a"], state)
+    assert load_submitted_urls(state) == {"url-a", "url-b"}
 
 
 def test_browser_route_blocks_images_and_media_but_continues_documents(monkeypatch):

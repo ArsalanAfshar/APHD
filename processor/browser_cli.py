@@ -8,22 +8,26 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from processor.source.discovery import DEFAULT_DISCOVERY_URLS, DiscoveryConfig
-
-MAX_WORKER_URL_BATCH = 200
+from processor.source.browser_discovery import (
+    DEFAULT_CREATOR_RANKING_URLS,
+    default_discovery_state_path,
+    discover_ranked_creator_urls_with_chromium,
+    record_submitted_urls,
+)
+from processor.source.discovery import DiscoveryConfig
 from processor.worker_client import WorkerClient
 
+MAX_WORKER_URL_BATCH = 200
 
-def _discovery_urls() -> tuple[str, ...]:
-    raw = os.environ.get("PORN_DISCOVERY_URLS", "")
+
+def _creator_ranking_urls() -> tuple[str, ...]:
+    raw = os.environ.get("PORN_CREATOR_RANKING_URLS", "")
     if not raw.strip():
-        return DEFAULT_DISCOVERY_URLS
+        return DEFAULT_CREATOR_RANKING_URLS
     return tuple(item.strip() for line in raw.splitlines() for item in line.split(",") if item.strip())
 
 
 def run_browser_discovery(*, submit: bool) -> int:
-    from processor.source.browser_discovery import discover_with_chromium
-
     try:
         if submit and (not os.environ.get("WORKER_BASE_URL") or not os.environ.get("PROCESSOR_API_KEY")):
             raise ValueError("Set WORKER_BASE_URL and PROCESSOR_API_KEY in the local .env file before submitting")
@@ -38,13 +42,23 @@ def run_browser_discovery(*, submit: bool) -> int:
                 file=sys.stderr,
                 flush=True,
             )
+        ranking_urls = _creator_ranking_urls()
+        max_creators = int(os.environ.get("DISCOVERY_MAX_CREATORS", "40"))
+        per_creator_limit = int(os.environ.get("DISCOVERY_URLS_PER_CREATOR", "5"))
+        lookahead = int(os.environ.get("DISCOVERY_CREATOR_LOOKAHEAD", "20"))
+        state_path = default_discovery_state_path()
         config = DiscoveryConfig(
             max_results=max_scan,
             max_scan=max_scan,
-            discovery_urls=_discovery_urls(),
+            discovery_urls=ranking_urls,
         )
-        urls = discover_with_chromium(
+        urls = discover_ranked_creator_urls_with_chromium(
             config,
+            ranking_urls=ranking_urls,
+            state_path=state_path,
+            max_creators=max_creators,
+            per_creator_limit=per_creator_limit,
+            lookahead_per_creator=lookahead,
             age_wait_seconds=int(os.environ.get("CHROME_AGE_WAIT_SECONDS", "180")),
         )
     except Exception as error:
@@ -53,7 +67,13 @@ def run_browser_discovery(*, submit: bool) -> int:
 
     for url in urls:
         print(json.dumps({"url": url}, ensure_ascii=False))
-    summary = {"ok": True, "browser_urls": len(urls), "scan_limit": max_scan}
+    summary = {
+        "ok": True,
+        "browser_urls": len(urls),
+        "scan_limit": max_scan,
+        "creator_limit": max_creators,
+        "per_creator_limit": per_creator_limit,
+    }
     if not submit:
         print(json.dumps({**summary, "submitted": False}))
         return 0
@@ -63,6 +83,10 @@ def run_browser_discovery(*, submit: bool) -> int:
     except Exception as error:
         print(f"discovery_submit_failed={type(error).__name__}: {error}", file=sys.stderr)
         return 1
+    try:
+        record_submitted_urls(urls, state_path)
+    except Exception as error:
+        print(f"discovery_state_save_warning={type(error).__name__}: next run may report Worker duplicates", file=sys.stderr)
     print(json.dumps({**summary, **result}))
     return 0
 
