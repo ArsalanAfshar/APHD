@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 import re
 from typing import Any, Callable, Iterable
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from processor.source.cookies import cookiefile_from_env
 from processor.source.pornhub import (
@@ -24,10 +24,11 @@ MAX_SCAN_HARD_LIMIT = 250
 MIN_HEIGHT = 360
 MAX_HEIGHT = 720
 MAX_CONSECUTIVE_TRANSPORT_FAILURES = 3
-DEFAULT_DISCOVERY_URLS = (
-    "https://www.pornhub.com/video?o=mr",  # newest uploads
-    "https://www.pornhub.com/video?o=mv",  # most viewed
-    "https://www.pornhub.com/video?o=tr",  # top rated
+_DISCOVERY_SORTS = ("mr", "mv", "tr", "cm", "ht", "lg")
+DEFAULT_DISCOVERY_URLS = tuple(
+    f"https://www.pornhub.com/video?o={sort}&page={page}"
+    for page in (1, 2, 3)
+    for sort in _DISCOVERY_SORTS
 )
 
 
@@ -64,13 +65,19 @@ def _video_url(entry: dict[str, Any]) -> str | None:
             raw = "https://" + raw[len("http://"):]
         try:
             validate_pornhub_url(raw)
-            if "viewkey=" in raw or "/embed/" in raw or "/video/show?" in raw:
-                return raw
-        except SourceRejected:
+            parsed = urlparse(raw)
+            query = parse_qs(parsed.query)
+            viewkey = (query.get("viewkey") or [None])[0]
+            if viewkey and re.fullmatch(r"[A-Za-z0-9_-]+", viewkey):
+                return f"https://www.pornhub.com/view_video.php?viewkey={quote(viewkey, safe='')}"
+            embed = re.fullmatch(r"/embed/([A-Za-z0-9_-]+)/?", parsed.path)
+            if embed:
+                return f"https://www.pornhub.com/view_video.php?viewkey={quote(embed.group(1), safe='')}"
+        except (SourceRejected, ValueError):
             return None
     video_id = str(entry.get("id") or "").strip()
     if video_id and re.fullmatch(r"[A-Za-z0-9_-]+", video_id):
-        return f"https://www.pornhub.com/view_video.php?viewkey={video_id}"
+        return f"https://www.pornhub.com/view_video.php?viewkey={quote(video_id, safe='')}"
     return None
 
 

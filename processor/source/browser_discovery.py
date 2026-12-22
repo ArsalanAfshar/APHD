@@ -79,27 +79,31 @@ def discover_with_chromium(
                 "If an age-confirmation page appears, confirm it manually in Chrome."
             )
             per_listing_limit = max(1, (config.max_scan + len(config.discovery_urls) - 1) // len(config.discovery_urls))
-            for listing_url in config.discovery_urls:
+            listing_errors = 0
+            for listing_index, listing_url in enumerate(config.discovery_urls):
                 if len(urls) >= config.max_scan:
                     break
                 try:
                     response = page.goto(listing_url, wait_until="domcontentloaded", timeout=60_000)
-                except PlaywrightTimeoutError as error:
-                    raise SourceRejected("Chrome navigation timed out while opening a listing") from error
-                status = response.status if response else None
-                if status is not None and status >= 400:
-                    raise SourceRejected(f"Chrome received HTTP {status} from a listing page")
-
-                try:
+                    status = response.status if response else None
+                    if status is not None and status >= 400:
+                        raise SourceRejected(f"HTTP {status}")
+                    # Allow a full manual age-gate wait on the first page; later catalog pages
+                    # should fail fast so one stale listing cannot hold up a wide scan.
+                    wait_ms = age_wait_seconds * 1000 if listing_index == 0 else min(age_wait_seconds * 1000, 20_000)
                     page.wait_for_function(
                         "document.querySelectorAll(\"a[href*='viewkey=']\").length > 0",
-                        timeout=age_wait_seconds * 1000,
+                        timeout=wait_ms,
                     )
-                except PlaywrightTimeoutError as error:
-                    raise SourceRejected(
-                        "No video links appeared before the wait expired; if an age prompt is visible, "
-                        "confirm it manually. No URLs were submitted."
-                    ) from error
+                except (PlaywrightTimeoutError, PlaywrightError, SourceRejected) as error:
+                    listing_errors += 1
+                    if listing_index == 0 and isinstance(error, PlaywrightTimeoutError):
+                        raise SourceRejected(
+                            "No video links appeared before the wait expired; if an age prompt is visible, "
+                            "confirm it manually. No URLs were submitted."
+                        ) from error
+                    print(f"listing_skipped={listing_url}: {type(error).__name__}", flush=True)
+                    continue
 
                 raw_hrefs = page.locator('a[href*="viewkey="]').evaluate_all(
                     "elements => elements.map(element => element.getAttribute('href'))"
@@ -117,7 +121,10 @@ def discover_with_chromium(
                             break
 
             if not urls:
-                raise SourceRejected("Chrome loaded the configured pages but found no Pornhub video links")
+                raise SourceRejected(
+                    f"No Pornhub video URLs found across {len(config.discovery_urls)} listing pages "
+                    f"({listing_errors} pages failed or timed out)"
+                )
         finally:
             context.close()
             browser.close()

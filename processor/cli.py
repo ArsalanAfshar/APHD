@@ -20,6 +20,7 @@ from processor.downloader import (
     DEFAULT_MAX_MEDIA_BYTES,
     MAX_SOURCE_MEDIA_BYTES,
     create_midpoint_thumbnail,
+    create_source_thumbnail,
     download_media,
     probe_video,
 )
@@ -62,15 +63,6 @@ def _transport():
     if choice != "mtproto":
         raise ValueError("UPLOAD_TRANSPORT must be mtproto; Bot API uploads are disabled")
     return MtprotoTransport()
-
-
-def _valid_source_thumbnail(value: str) -> bool:
-    parsed = urlparse(value)
-    host = (parsed.hostname or "").lower()
-    return parsed.scheme == "https" and not parsed.username and not parsed.password and (
-        host == "pornhub.com" or host.endswith(".pornhub.com") or
-        host == "phncdn.com" or host.endswith(".phncdn.com")
-    )
 
 
 def process_one(
@@ -133,9 +125,9 @@ def process_one(
             print(f"stage=archive_upload_complete message_id={stored.message_id} file_bytes={stored.reported_size}", flush=True)
             if stored.chat_id != storage_channel or stored.reported_size not in (None, actual_size):
                 raise RuntimeError("Uploaded Telegram message does not match requested storage channel/size")
-            thumbnail_url = metadata.raw.get("thumbnail")
-            if not isinstance(thumbnail_url, str) or not _valid_source_thumbnail(thumbnail_url):
-                thumbnail_url = None
+            # Prefer the source's original thumbnail, but download and cache it locally rather
+            # than making Telegram fetch a signed CDN URL. Fall back to a video frame if needed.
+            thumbnail_url = None
             payload = {
                 "creator_id": metadata.creator_id,
                 "external_id": metadata.external_id,
@@ -163,12 +155,21 @@ def process_one(
                     "source_host": urlparse(metadata.canonical_url).hostname,
                 },
             }
-            if thumbnail_url is None:
+            thumbnail_path = None
+            source_thumbnail = metadata.raw.get("thumbnail")
+            if isinstance(source_thumbnail, str) and source_thumbnail.strip():
+                try:
+                    thumbnail_path = create_source_thumbnail(
+                        source_thumbnail, directory / "source-thumbnail.jpg",
+                    )
+                except Exception as error:
+                    print(f"source_thumbnail_unavailable={type(error).__name__}; using midpoint frame", file=sys.stderr)
+            if thumbnail_path is None:
                 thumbnail_path = create_midpoint_thumbnail(
                     file_path, directory / "midpoint-thumbnail.jpg",
                     duration_seconds=video_info.duration_seconds,
                 )
-                payload["thumbnail_image_b64"] = base64.b64encode(thumbnail_path.read_bytes()).decode("ascii")
+            payload["thumbnail_image_b64"] = base64.b64encode(thumbnail_path.read_bytes()).decode("ascii")
             # Once an ingest request is sent, a timeout is ambiguous: the Worker may have committed it.
             # Retain the private archive message on ambiguity rather than break a committed D1 reference.
             ingest_attempted = True
@@ -201,17 +202,6 @@ def _discovery_config(*, batch_size: int, max_scan: int) -> DiscoveryConfig:
         max_scan=max_scan,
         discovery_urls=_discovery_urls(),
     )
-
-
-def _metadata_payload(metadata) -> dict:
-    return {
-        "creator_id": metadata.creator_id,
-        "external_id": metadata.external_id,
-        "canonical_url": metadata.canonical_url,
-        "view_count": metadata.raw.get("view_count"),
-        "published_at": metadata.published_at,
-        "estimated_size": metadata.estimated_size,
-    }
 
 
 def _format_selector() -> str:
@@ -300,7 +290,7 @@ def _run_local_discovery(*, submit: bool) -> int:
         print(json.dumps({"ok": True, "discovered": len(candidates), "submitted": 0, "skipped_not_allowlisted": skipped}))
         return 0
     try:
-        result = WorkerClient().submit_discovery([_metadata_payload(item) for item in authorized])
+        result = WorkerClient().submit_discovery_urls([item.canonical_url for item in authorized])
     except Exception as error:
         print(f"discovery_submit_failed={type(error).__name__}: {error}", file=sys.stderr)
         return 1
@@ -363,6 +353,54 @@ def _process_claimed_candidate(
         return "failed"
 
 
+def _repair_failed_thumbnail_media(client: WorkerClient, *, deadline: float | None = None) -> int:
+    try:
+        repairs = client.list_thumbnail_repairs(limit=50)
+    except Exception as error:
+        print(f"thumbnail_repair_list_failed={type(error).__name__}: {error}", file=sys.stderr)
+        return 0
+    if not repairs:
+        return 0
+
+    transport = MtprotoTransport()
+    repaired = 0
+    for item in repairs:
+        if deadline is not None and time.monotonic() >= deadline:
+            print("thumbnail_repair_stopped=action_time_budget", flush=True)
+            break
+        media_id = int(item["media_id"])
+        try:
+            with tempfile.TemporaryDirectory(prefix=f"aphd-thumbnail-repair-{media_id}-") as temp:
+                directory = Path(temp)
+                source = transport.download_stored_video(
+                    int(item["telegram_storage_chat_id"]),
+                    int(item["telegram_storage_message_id"]),
+                    directory / f"{media_id}.archive.mp4",
+                )
+                info = probe_video(source)
+                thumbnail = None
+                source_thumbnail = item.get("source_thumbnail_url")
+                if isinstance(source_thumbnail, str) and source_thumbnail:
+                    try:
+                        thumbnail = create_source_thumbnail(
+                            source_thumbnail, directory / "source-thumbnail.jpg",
+                        )
+                    except Exception as error:
+                        print(f"repair_source_thumbnail_unavailable media_id={media_id}: {type(error).__name__}; using midpoint", file=sys.stderr)
+                if thumbnail is None:
+                    thumbnail = create_midpoint_thumbnail(
+                        source, directory / "midpoint-thumbnail.jpg",
+                        duration_seconds=info.duration_seconds,
+                    )
+                encoded = base64.b64encode(thumbnail.read_bytes()).decode("ascii")
+                client.repair_media_thumbnail(media_id, encoded)
+            repaired += 1
+            print(f"stage=thumbnail_repaired media_id={media_id}", flush=True)
+        except Exception as error:
+            print(f"thumbnail_repair_failed media_id={media_id}: {type(error).__name__}: {error}", file=sys.stderr)
+    return repaired
+
+
 def _run_queued_processing() -> int:
     allowlist = _creator_allowlist()
     if not allowlist:
@@ -398,11 +436,19 @@ def _run_queued_processing() -> int:
         return 2
     client = WorkerClient()
     attempted = failed = skipped = qualified = 0
-    attempt_limit = max_items if not wait_for_target else target_count * 1000
-    print(f"processor_plan target={target_count} parallel={parallelism} ffmpeg_threads_per_video=2", flush=True)
+    run_timeout = max(60, int(os.environ.get("PROCESSOR_RUN_TIMEOUT_SECONDS", "20700")))
+    try:
+        started_at = float(os.environ.get("PROCESSOR_RUN_STARTED_AT", str(time.time())))
+    except ValueError:
+        started_at = time.time()
+    remaining_budget = max(0, run_timeout - max(0, time.time() - started_at))
+    deadline = time.monotonic() + remaining_budget
+    repaired = _repair_failed_thumbnail_media(client, deadline=deadline)
+    print(f"processor_plan target={target_count} parallel={parallelism} ffmpeg_threads_per_video=2 run_timeout_seconds={run_timeout} thumbnails_repaired={repaired}", flush=True)
+    queue_exhausted = False
     with ThreadPoolExecutor(max_workers=parallelism, thread_name_prefix="aphd-media") as pool:
-        while qualified < target_count and attempted < attempt_limit:
-            slots = min(parallelism, target_count - qualified, attempt_limit - attempted)
+        while time.monotonic() < deadline:
+            slots = min(parallelism, max(1, target_count - qualified))
             claimed: list[tuple[dict, bool]] = []
             for _ in range(slots):
                 try:
@@ -416,10 +462,18 @@ def _run_queued_processing() -> int:
                     break
                 claimed.append((candidate, url_candidate is not None))
             if not claimed:
-                if wait_for_target and qualified < target_count:
-                    print(f"stage=queue_empty waiting_seconds=30 qualified={qualified}/{target_count}", flush=True)
-                    time.sleep(30)
+                retry_after = max(
+                    client.last_discovery_url_retry_after_seconds,
+                    client.last_discovery_candidate_retry_after_seconds,
+                )
+                remaining = deadline - time.monotonic()
+                if retry_after > 0 and remaining > 1:
+                    pause = min(retry_after, int(remaining))
+                    print(f"stage=queue_wait retry_after_seconds={pause} qualified={qualified}/{target_count}", flush=True)
+                    time.sleep(pause)
                     continue
+                queue_exhausted = retry_after == 0
+                print(f"stage=queue_empty qualified={qualified}/{target_count} attempted={attempted} pending_retry_seconds={retry_after}", flush=True)
                 break
             attempted += len(claimed)
             futures = [pool.submit(
@@ -438,11 +492,12 @@ def _run_queued_processing() -> int:
                 print(f"stage=candidate_result outcome={outcome} qualified={qualified}/{target_count}", flush=True)
     reached_target = qualified >= target_count
     print(json.dumps({
-        "ok": reached_target or (not wait_for_target and failed == 0),
+        "ok": failed == 0,
         "target": target_count, "qualified": qualified, "attempted": attempted,
         "skipped": skipped, "failed": failed, "reached_target": reached_target,
+        "queue_exhausted": queue_exhausted,
     }))
-    return 0 if reached_target or (not wait_for_target and failed == 0) else 1
+    return 0 if failed == 0 else 1
 
 def main() -> int:
     commands = {"discover", "submit-discovery", "discover-browser", "submit-browser-discovery", "run"}
