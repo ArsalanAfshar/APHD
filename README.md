@@ -153,10 +153,10 @@ Secret webhook header توسط Worker بررسی می‌شود. توکن را د
 | `WORKER_BASE_URL` | `https://<worker>.<account>.workers.dev`؛ همین مقدار در `.env` محلی هم لازم است |
 | `STORAGE_CHANNEL_ID` | شناسهٔ عددی کانال خصوصی |
 | `TELEGRAM_TEST_RECIPIENT_ID` | شناسهٔ عددی گیرندهٔ آزمایشی؛ گیرنده باید قبلاً ربات را `/start` کرده باشد |
-| `DISCOVERY_BATCH_SIZE` | محلی؛ هدف URLهای واجدشرایط در هر اجرا؛ پیش‌فرض ۱۰۰ و حداکثر ۲۰۰ |
+| `DISCOVERY_BATCH_SIZE` | محلی؛ اندازهٔ batch برای مسیر metadata discovery؛ پیش‌فرض ۵۰ و حداکثر ۲۰۰ |
 | `PORN_DISCOVERY_URLS` | محلی و اختیاری؛ listingهای HTTPS عمومی؛ خالی = صفحات پیش‌فرض |
 | `MIN_VIEWS` / `MAX_VIDEO_AGE_DAYS` | محلی؛ حداقل ۵۰٬۰۰۰ بازدید و حداکثر ۳۰ روز؛ قابل شل‌کردن نیست |
-| `MAX_DISCOVERY_SCAN` | محلی؛ سقف بررسی metadata روی دستگاه محلی؛ پیش‌فرض/حداکثر ۱۲۰۰ |
+| `MAX_DISCOVERY_SCAN` | محلی؛ سقف URLهای خام Chrome برای ارسال به صف؛ پیش‌فرض/حداکثر ارسالی ۲۰۰ (Worker سقف ۲۰۰ دارد) |
 | `PH_BROWSER_PROFILE_DIR` | محلی و اختیاری؛ مسیر پروفایل Chrome مخصوص APHD؛ پیش‌فرض زیر `%LOCALAPPDATA%` |
 | `CHROME_AGE_WAIT_SECONDS` | محلی؛ انتظار برای تأیید دستی و ظاهرشدن لینک‌ها؛ پیش‌فرض ۱۸۰ ثانیه |
 | `PH_AUTHORIZED_CREATOR_IDS` | محلی و GitHub؛ Creator IDهای مجاز جداشده با کاما؛ `*` فقط برای مجوز واقعاً فراگیر |
@@ -249,11 +249,11 @@ npx wrangler dev
 ## کشف محلی با Chrome و ارسال خودکار به صف
 
 1. Chrome پایدار و Python 3.12 Launcher باید نصب باشند. فایل `.env.example` را به `.env` کپی کن و `WORKER_BASE_URL` و `PROCESSOR_API_KEY` را فقط در `.env` محلی خودت تنظیم کن؛ فایل حاوی کلید را منتشر یا ارسال نکن.
-2. روی `scripts\discover-submit.cmd` دوبار کلیک کن. اجرای اول به‌طور خودکار `.venv` را می‌سازد و وابستگی‌های Chrome و بررسی محلی metadata را نصب می‌کند؛ دفعات بعد مستقیم اجرا می‌شود.
+2. روی `scripts\discover-submit.cmd` دوبار کلیک کن. اجرای اول به‌طور خودکار `.venv` را می‌سازد و وابستگی‌های لازم برای Chrome را نصب می‌کند؛ دفعات بعد مستقیم اجرا می‌شود.
 3. Chrome قابل‌مشاهده باز می‌شود تا اگر gate ۱۸+ آمد، آن را دستی در همان صفحه تأیید کنی. درخواست تصویر/ویدیو مسدود است و عکس، thumbnail، canvas و پس‌زمینه‌های تصویری با CSS مخفی می‌شوند؛ اگر لینک‌ها ظاهر نشدند، چیزی submit نمی‌شود.
-4. برنامه تا سقف `MAX_DISCOVERY_SCAN` (پیش‌فرض ۱۲۰۰) لینک‌های canonical را از چندین listing جمع می‌کند. سپس روی همین رایانه، yt-dlp metadata را بررسی می‌کند و فقط URLهای public/free با دست‌کم ۵۰٬۰۰۰ بازدید، حداکثر ۳۰ روز سن، کیفیت پشتیبانی‌شده و Creator حاضر در `PH_AUTHORIZED_CREATOR_IDS` را نگه می‌دارد. هدف پیش‌فرض ۱۰۰ URL واجدشرایط در هر اجراست؛ اگر همهٔ فهرست‌ها/سقف اسکن تمام شود و تعداد واجدشرایط کمتر باشد، تعداد واقعی و `target_met=false` گزارش می‌شود و فقط همان موارد واجدشرایط ارسال می‌شوند. Worker هنگام پردازش دوباره فیلترها را بررسی می‌کند.
+4. برنامه تا سقف `MAX_DISCOVERY_SCAN` (پیش‌فرض ۲۰۰) لینک‌های canonical را از چندین listing جمع می‌کند و بلافاصله همان URLهای خام را به صف Worker می‌فرستد؛ روی رایانهٔ محلی metadata بررسی نمی‌شود. Worker و پردازشگر بعداً فیلترهای پروژه، از جمله Creatorهای مجاز، بازدید، تازگی و کیفیت را اعمال می‌کنند.
 
-برای ارسال، در `.env` محلی `WORKER_BASE_URL`، `PROCESSOR_API_KEY`، و فهرست Creatorهای مجاز را تنظیم کن. هیچ metadata یا URL خامِ فیلترنشده‌ای به Worker ارسال نمی‌شود.
+برای ارسال، در `.env` محلی `WORKER_BASE_URL` و `PROCESSOR_API_KEY` را تنظیم کن.
 
 پس از ادغام تغییرات Worker، در پوشهٔ `backend/worker` migrationهای D1 را اعمال و Worker را deploy کن:
 
