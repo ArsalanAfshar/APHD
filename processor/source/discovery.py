@@ -19,15 +19,15 @@ MIN_VIEWS_DEFAULT = 50_000
 MAX_AGE_DAYS_DEFAULT = 30
 MAX_RESULTS_DEFAULT = 200
 MAX_RESULTS_HARD_LIMIT = 200
-MAX_SCAN_DEFAULT = 250
-MAX_SCAN_HARD_LIMIT = 250
+MAX_SCAN_DEFAULT = 1200
+MAX_SCAN_HARD_LIMIT = 1200
 MIN_HEIGHT = 360
 MAX_HEIGHT = 720
 MAX_CONSECUTIVE_TRANSPORT_FAILURES = 3
 _DISCOVERY_SORTS = ("mr", "mv", "tr", "cm", "ht", "lg")
 DEFAULT_DISCOVERY_URLS = tuple(
     f"https://www.pornhub.com/video?o={sort}&page={page}"
-    for page in (1, 2, 3, 4, 5)
+    for page in range(1, 11)
     for sort in _DISCOVERY_SORTS
 )
 
@@ -176,6 +176,7 @@ def find_popular_recent_from_urls(
     *,
     now: datetime | None = None,
     progress: Callable[[int, int], None] | None = None,
+    creator_allowlist: set[str] | None = None,
 ) -> list[MediaMetadata]:
     """Inspect an already-discovered bounded URL set and enforce all media filters."""
     config.validate()
@@ -210,6 +211,8 @@ def find_popular_recent_from_urls(
         if progress and (index % 10 == 0 or index == len(bounded_urls)):
             progress(index, len(bounded_urls))
         if metadata.external_id in inspected:
+            continue
+        if creator_allowlist is not None and "*" not in creator_allowlist and metadata.creator_id not in creator_allowlist:
             continue
         info = metadata.raw
         availability = str(info.get("availability") or "public").lower()

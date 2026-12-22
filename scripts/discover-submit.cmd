@@ -1,7 +1,6 @@
 @echo off
 setlocal
 cd /d "%~dp0\.."
-set "DISCOVERY_BATCH_SIZE=200"
 
 where py >nul 2>nul
 if errorlevel 1 (
@@ -20,9 +19,9 @@ if not exist ".venv\Scripts\python.exe" (
   )
 )
 
-".venv\Scripts\python.exe" -c "import playwright, requests, dotenv" >nul 2>nul
+".venv\Scripts\python.exe" -c "import playwright, yt_dlp, requests, dotenv" >nul 2>nul
 if errorlevel 1 (
-  echo Installing the small URL-discovery dependencies...
+  echo Installing browser and local metadata-check dependencies...
   ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r processor\browser-requirements.txt
   if errorlevel 1 (
     echo Dependency installation failed. Check your network and try again.
