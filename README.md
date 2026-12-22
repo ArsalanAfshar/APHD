@@ -162,7 +162,7 @@ Secret webhook header توسط Worker بررسی می‌شود. توکن را د
 | `PH_AUTHORIZED_CREATOR_IDS` | محلی و GitHub؛ Creator IDهای مجاز جداشده با کاما؛ `*` فقط برای مجوز واقعاً فراگیر |
 | `MAX_MEDIA_BYTES` | سقف خروجی نهایی؛ hard cap برابر ۴۰۰ MiB (`419430400`) |
 | `MAX_SOURCE_MEDIA_BYTES` | سقف فایل خام موقت پیش از فشرده‌سازی؛ حداکثر ۱ GiB |
-| `TELEGRAM_UPLOAD_PARTS_IN_FLIGHT` | تعداد قطعه‌های MTProto هم‌زمان در هر فایل؛ پیش‌فرض ۴، قابل‌تنظیم از ۱ تا ۸ |
+| `TELEGRAM_UPLOAD_PARTS_IN_FLIGHT` | تعداد قطعه‌های MTProto هم‌زمان در هر فایل؛ مقدار workflow فعلاً ۸ است (حداکثر ۸) |
 | `MEDIA_CATEGORY` | مثلاً `general` |
 
 مدیر سیستم باید برای هر Creator ID مجاز، از گفت‌وگوی خصوصی Bot دستور زیر را بفرستد و توضیح/شناسهٔ مدرک مجوز را ثبت کند. برای مجوز واقعاً فراگیر می‌توان `*` را به‌کار برد؛ این فقط اظهار مدیر است، نه راستی‌آزمایی مستقل:

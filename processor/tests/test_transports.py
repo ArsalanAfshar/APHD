@@ -7,7 +7,7 @@ import pytest
 
 from processor.cli import _transport
 from processor.transports.bot_api import BOT_API_UPLOAD_LIMIT, BotApiTransport
-from processor.transports.mtproto import MtprotoTransport, _upload_file_parallel
+from processor.transports.mtproto import MtprotoTransport, _upload_file_parallel, _upload_parallelism
 
 
 def test_processor_transport_is_mtproto_only(monkeypatch: pytest.MonkeyPatch):
@@ -23,6 +23,11 @@ def test_processor_rejects_non_mtproto_transport(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("UPLOAD_TRANSPORT", choice)
     with pytest.raises(ValueError, match="must be mtproto"):
         _transport()
+
+
+def test_mtproto_upload_parallelism_defaults_to_eight(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("TELEGRAM_UPLOAD_PARTS_IN_FLIGHT", raising=False)
+    assert _upload_parallelism() == 8
 
 
 def test_large_mtproto_upload_uses_bounded_parallel_parts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
