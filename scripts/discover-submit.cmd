@@ -19,7 +19,7 @@ if not exist ".venv\Scripts\python.exe" (
   )
 )
 
-".venv\Scripts\python.exe" -c "import playwright, yt_dlp, requests, dotenv" >nul 2>nul
+".venv\Scripts\python.exe" -c "import playwright, requests, dotenv" >nul 2>nul
 if errorlevel 1 (
   echo Installing browser and local metadata-check dependencies...
   ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r processor\browser-requirements.txt
