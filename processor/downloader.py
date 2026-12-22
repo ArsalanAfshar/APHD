@@ -214,7 +214,10 @@ def _encode_capped(source: Path, output: Path, *, max_bytes: int, duration: int,
         _run_ffmpeg([
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
             "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
-            "-vf", f"scale=-2:{target_height}:force_original_aspect_ratio=decrease",
+            "-vf", (
+                f"scale=-2:{target_height}:force_original_aspect_ratio=decrease,"
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+            ),
             "-filter_threads", "2", "-threads", "2",
             "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
             "-b:v", str(video_bitrate), "-maxrate", str(video_bitrate), "-bufsize", str(video_bitrate * 2),

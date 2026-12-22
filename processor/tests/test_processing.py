@@ -117,7 +117,9 @@ def test_encode_retries_with_lower_bitrate_until_under_hard_cap(tmp_path: Path, 
     _encode_capped(source, output, max_bytes=100, duration=600, target_height=360)
     assert len(calls) == 2
     assert output.stat().st_size == 80
-    assert "scale=-2:360:force_original_aspect_ratio=decrease" in calls[0]
+    video_filter = calls[0][calls[0].index("-vf") + 1]
+    assert "scale=-2:360:force_original_aspect_ratio=decrease" in video_filter
+    assert "pad=ceil(iw/2)*2:ceil(ih/2)*2" in video_filter
     assert "2" in calls[0]
 
 
