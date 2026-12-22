@@ -1,4 +1,4 @@
-name: Authorized Pornhub media processing
+name: Process queued Pornhub URLs
 
 on:
   workflow_dispatch:
@@ -89,7 +89,7 @@ jobs:
             echo "PORN_COOKIES_FILE=" >> "$GITHUB_ENV"
             echo "No Pornhub cookie secret configured; continuing without cookies."
           fi
-      - name: Repair failed thumbnails and process locally discovered URLs
+      - name: Process URLs already submitted from local Chrome
         run: python -m processor.cli run
       - name: Remove temporary processor files
         if: always()

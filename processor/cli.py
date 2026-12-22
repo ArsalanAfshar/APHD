@@ -353,20 +353,23 @@ def _process_claimed_candidate(
         return "failed"
 
 
-def _repair_failed_thumbnail_media(client: WorkerClient, *, deadline: float | None = None) -> int:
+def _repair_failed_thumbnail_media(
+    client: WorkerClient, *, deadline: float | None = None,
+) -> tuple[int, int, int]:
     try:
         repairs = client.list_thumbnail_repairs(limit=50)
     except Exception as error:
         print(f"thumbnail_repair_list_failed={type(error).__name__}: {error}", file=sys.stderr)
-        return 0
+        return 0, 1, 0
     if not repairs:
-        return 0
+        return 0, 0, 0
 
     transport = MtprotoTransport()
-    repaired = 0
-    for item in repairs:
+    repaired = failed = deferred = 0
+    for index, item in enumerate(repairs):
         if deadline is not None and time.monotonic() >= deadline:
-            print("thumbnail_repair_stopped=action_time_budget", flush=True)
+            deferred = len(repairs) - index
+            print(f"thumbnail_repair_deferred={deferred}:action_time_budget", flush=True)
             break
         media_id = int(item["media_id"])
         try:
@@ -397,8 +400,28 @@ def _repair_failed_thumbnail_media(client: WorkerClient, *, deadline: float | No
             repaired += 1
             print(f"stage=thumbnail_repaired media_id={media_id}", flush=True)
         except Exception as error:
+            failed += 1
             print(f"thumbnail_repair_failed media_id={media_id}: {type(error).__name__}: {error}", file=sys.stderr)
-    return repaired
+    return repaired, failed, deferred
+
+
+def _run_thumbnail_repairs() -> int:
+    client = WorkerClient()
+    run_timeout = max(60, int(os.environ.get("PROCESSOR_RUN_TIMEOUT_SECONDS", "20700")))
+    try:
+        started_at = float(os.environ.get("PROCESSOR_RUN_STARTED_AT", str(time.time())))
+    except ValueError:
+        started_at = time.time()
+    remaining_budget = max(0, run_timeout - max(0, time.time() - started_at))
+    deadline = time.monotonic() + remaining_budget
+    repaired, failed, deferred = _repair_failed_thumbnail_media(client, deadline=deadline)
+    print(json.dumps({
+        "ok": failed == 0 and deferred == 0,
+        "thumbnail_repaired": repaired,
+        "thumbnail_failed": failed,
+        "thumbnail_deferred": deferred,
+    }))
+    return 0 if failed == 0 and deferred == 0 else 1
 
 
 def _run_queued_processing() -> int:
@@ -443,8 +466,7 @@ def _run_queued_processing() -> int:
         started_at = time.time()
     remaining_budget = max(0, run_timeout - max(0, time.time() - started_at))
     deadline = time.monotonic() + remaining_budget
-    repaired = _repair_failed_thumbnail_media(client, deadline=deadline)
-    print(f"processor_plan target={target_count} parallel={parallelism} ffmpeg_threads_per_video=2 run_timeout_seconds={run_timeout} thumbnails_repaired={repaired}", flush=True)
+    print(f"processor_plan target={target_count} parallel={parallelism} ffmpeg_threads_per_video=2 run_timeout_seconds={run_timeout}", flush=True)
     queue_exhausted = False
     with ThreadPoolExecutor(max_workers=parallelism, thread_name_prefix="aphd-media") as pool:
         while time.monotonic() < deadline:
@@ -500,17 +522,19 @@ def _run_queued_processing() -> int:
     return 0 if failed == 0 else 1
 
 def main() -> int:
-    commands = {"discover", "submit-discovery", "discover-browser", "submit-browser-discovery", "run"}
+    commands = {"discover", "submit-discovery", "discover-browser", "submit-browser-discovery", "run", "repair-thumbnails"}
     if len(sys.argv) < 2 or sys.argv[1] not in commands:
         print(
             "usage: python -m processor.cli "
-            "{discover|submit-discovery|discover-browser|submit-browser-discovery|run}",
+            "{discover|submit-discovery|discover-browser|submit-browser-discovery|run|repair-thumbnails}",
             file=sys.stderr,
         )
         return 2
     mode = sys.argv[1]
     if mode == "run":
         return _run_queued_processing()
+    if mode == "repair-thumbnails":
+        return _run_thumbnail_repairs()
     if mode in {"discover-browser", "submit-browser-discovery"}:
         from processor.browser_cli import run_browser_discovery
 
