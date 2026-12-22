@@ -6,7 +6,9 @@ from datetime import datetime, timezone
 import pytest
 
 from processor.source.discovery import (
+    DEFAULT_DISCOVERY_URLS,
     DiscoveryConfig,
+    _video_url,
     _listing_entries,
     discover_video_urls,
     find_popular_recent,
@@ -31,6 +33,25 @@ class FakeYDL(AbstractContextManager):
 
 def factory_for(listings):
     return lambda options: FakeYDL(options, listings)
+
+
+def test_default_discovery_spans_multiple_sorts_and_pages():
+    assert len(DEFAULT_DISCOVERY_URLS) >= 12
+    assert {"mr", "mv", "tr", "cm", "ht", "lg"}.issubset({
+        url.split("o=", 1)[1].split("&", 1)[0] for url in DEFAULT_DISCOVERY_URLS
+    })
+    assert {"1", "2", "3"}.issubset({
+        url.split("page=", 1)[1] for url in DEFAULT_DISCOVERY_URLS
+    })
+
+
+def test_video_urls_are_canonicalized_and_tracking_parameters_removed():
+    assert _video_url({"webpage_url": "https://www.pornhub.com/embed/video_123?campaign=x"}) == (
+        "https://www.pornhub.com/view_video.php?viewkey=video_123"
+    )
+    assert _video_url({"webpage_url": "https://www.pornhub.com/view_video.php?viewkey=video_123&campaign=x"}) == (
+        "https://www.pornhub.com/view_video.php?viewkey=video_123"
+    )
 
 
 def test_discovery_scans_multiple_public_lists_and_deduplicates():

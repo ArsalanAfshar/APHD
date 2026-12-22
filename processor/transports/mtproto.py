@@ -131,6 +131,28 @@ class MtprotoTransport:
                 await client.disconnect()
         return asyncio.run(run())
 
+    def download_stored_video(self, chat_id: int, message_id: int, destination: Path) -> Path:
+        async def run() -> Path:
+            client = self._client()
+            await client.connect()
+            try:
+                if not await client.is_user_authorized():
+                    raise RuntimeError("MTProto session is not authorized")
+                message = await client.get_messages(chat_id, ids=message_id)
+                if message is None or not getattr(message, "media", None):
+                    raise RuntimeError(f"Stored Telegram video {message_id} was not found")
+                timeout = float(os.environ.get("TELEGRAM_ARCHIVE_DOWNLOAD_TIMEOUT_SECONDS", "1800"))
+                downloaded = await asyncio.wait_for(
+                    client.download_media(message, file=str(destination)), timeout=timeout,
+                )
+                path = Path(downloaded) if downloaded else destination
+                if not path.is_file() or path.stat().st_size <= 0:
+                    raise RuntimeError(f"Stored Telegram video {message_id} downloaded empty")
+                return path
+            finally:
+                await client.disconnect()
+        return asyncio.run(run())
+
     def delete(self, message: StoredMessage) -> None:
         async def run() -> None:
             client = self._client()

@@ -12,6 +12,7 @@ from processor.downloader import (
     _choose_format,
     _encode_capped,
     create_midpoint_thumbnail,
+    create_source_thumbnail,
     prepare_streamable_media,
     require_disk_space,
 )
@@ -118,6 +119,68 @@ def test_encode_retries_with_lower_bitrate_until_under_hard_cap(tmp_path: Path, 
     assert output.stat().st_size == 80
     assert "scale=-2:360:force_original_aspect_ratio=decrease" in calls[0]
     assert "2" in calls[0]
+
+
+def test_source_thumbnail_is_downloaded_and_normalized_locally(tmp_path: Path, monkeypatch):
+    output = tmp_path / "source-thumbnail.jpg"
+    seen_request = {}
+    seen_ffmpeg = {}
+
+    class Response:
+        status_code = 200
+        headers = {"Content-Type": "image/jpeg", "Content-Length": "8"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size):
+            assert chunk_size == 64 * 1024
+            yield b"original"
+
+    def fake_get(url, **kwargs):
+        seen_request.update(url=url, **kwargs)
+        return Response()
+
+    def fake_ffmpeg(args, **kwargs):
+        seen_ffmpeg.update(args=args, **kwargs)
+        seen_ffmpeg["source_bytes"] = Path(args[args.index("-i") + 1]).read_bytes()
+        Path(args[-1]).write_bytes(b"normalized-jpeg")
+
+    monkeypatch.setattr("processor.downloader.requests.get", fake_get)
+    monkeypatch.setattr("processor.downloader.subprocess.run", fake_ffmpeg)
+    assert create_source_thumbnail(
+        "https://pix-cdn77.phncdn.com/thumb.jpg?signature=abc", output,
+    ) == output
+    assert output.read_bytes() == b"normalized-jpeg"
+    assert seen_request["allow_redirects"] is False
+    assert seen_request["timeout"] == (5, 20)
+    assert seen_ffmpeg["source_bytes"] == b"original"
+    assert seen_ffmpeg["args"][-1] == str(output)
+    assert seen_ffmpeg["timeout"] == 30
+
+
+def test_source_thumbnail_rejects_untrusted_redirect(tmp_path: Path, monkeypatch):
+    class Response:
+        status_code = 302
+        headers = {"Location": "https://example.com/image.jpg"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    calls = []
+    monkeypatch.setattr("processor.downloader.requests.get", lambda url, **kwargs: (calls.append(url), Response())[1])
+    with pytest.raises(ValueError, match="redirect left"):
+        create_source_thumbnail("https://phncdn.com/image.jpg", tmp_path / "thumb.jpg")
+    assert calls == ["https://phncdn.com/image.jpg"]
 
 
 def test_missing_thumbnail_is_captured_from_video_midpoint(tmp_path: Path, monkeypatch):

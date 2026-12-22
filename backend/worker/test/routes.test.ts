@@ -70,7 +70,7 @@ describe('HTTP security boundaries', () => {
     } as unknown as Env['DB'];
     const response = await worker.fetch(new Request('https://worker.test/internal/discovery/urls/submit', {
       method: 'POST', headers: { 'content-type': 'application/json', 'X-Processor-Key': 'processor-secret' },
-      body: JSON.stringify({ urls: ['https://www.pornhub.com/view_video.php?viewkey=video1'] }),
+      body: JSON.stringify({ urls: ['https://www.pornhub.com/embed/video1?foo=tracking'] }),
     }), { ...env, DB: mockDb });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true, batch_id: 7, received: 1, accepted: 1, duplicates: 0 });

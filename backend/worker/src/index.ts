@@ -899,7 +899,15 @@ function validPornhubUrl(raw: string): boolean {
 function validPornhubVideoUrl(raw: string): boolean {
   if (!validPornhubUrl(raw)) return false;
   const url = new URL(raw);
-  return Boolean(url.searchParams.get('viewkey')?.trim()) || url.pathname.startsWith('/embed/') || url.pathname === '/video/show';
+  return Boolean(url.searchParams.get('viewkey')?.trim()) || /^\/embed\/[A-Za-z0-9_-]+\/?$/.test(url.pathname);
+}
+function canonicalPornhubVideoUrl(raw: string): string {
+  const url = new URL(raw);
+  const viewKey = url.searchParams.get('viewkey')?.trim();
+  const embedKey = /^\/embed\/([A-Za-z0-9_-]+)\/?$/.exec(url.pathname)?.[1];
+  const videoKey = viewKey || embedKey;
+  if (!videoKey) throw new Error('Pornhub URL has no stable video key');
+  return `https://www.pornhub.com/view_video.php?viewkey=${encodeURIComponent(videoKey)}`;
 }
 function validPopularity(viewCount: unknown, publishedAt: unknown): boolean {
   if (!Number.isSafeInteger(viewCount) || Number(viewCount) < 50000 || typeof publishedAt !== 'string') return false;
@@ -974,6 +982,15 @@ async function handleDiscoverySubmit(request: Request, env: Env): Promise<Respon
   }
   return json({ ok: true, received: items.length, accepted, duplicates, denied, too_large: tooLarge });
 }
+async function discoveryQueueRetryAfter(env: Env, table: 'discovery_candidates' | 'discovery_url_candidates'): Promise<number> {
+  const row = await env.DB.prepare(`SELECT MIN(CASE WHEN status='queued' THEN available_at ELSE lease_until END) AS next_at
+    FROM ${table} WHERE status IN ('queued','leased') AND attempts < ?`)
+    .bind(MAX_DISCOVERY_ATTEMPTS).first<{ next_at: string | null }>();
+  if (!row?.next_at) return 0;
+  const nextAt = Date.parse(row.next_at.replace(' ', 'T') + 'Z');
+  return Number.isFinite(nextAt) ? Math.max(0, Math.ceil((nextAt - Date.now()) / 1000)) : 0;
+}
+
 async function handleDiscoveryClaim(request: Request, env: Env): Promise<Response> {
   if (!processorAuthorized(request, env)) return json({ error: 'unauthorized' }, 401);
   await env.DB.prepare(`UPDATE discovery_candidates SET status='dead', lease_until=NULL,
@@ -990,7 +1007,7 @@ async function handleDiscoveryClaim(request: Request, env: Env): Promise<Respons
       id: number; creator_id: string; external_id: string; canonical_url: string;
       view_count: number; published_at: string; estimated_size: number | null;
     }>();
-  if (!candidate) return json({ ok: true, candidate: null });
+  if (!candidate) return json({ ok: true, candidate: null, retry_after_seconds: await discoveryQueueRetryAfter(env, 'discovery_candidates') });
   const claimed = await env.DB.prepare(`UPDATE discovery_candidates SET status='leased', attempts=attempts+1,
       lease_until=datetime('now', '+6 hours'), updated_at=CURRENT_TIMESTAMP WHERE id=? AND
       ((status='queued' AND available_at<=CURRENT_TIMESTAMP) OR (status='leased' AND lease_until<CURRENT_TIMESTAMP))`)
@@ -1031,7 +1048,7 @@ async function handleDiscoveryUrlSubmit(request: Request, env: Env): Promise<Res
   let accepted = 0;
   let duplicates = 0;
   for (const raw of input.urls as string[]) {
-    const canonicalUrl = new URL(raw).href;
+    const canonicalUrl = canonicalPornhubVideoUrl(raw);
     const result = await env.DB.prepare(`INSERT OR IGNORE INTO discovery_url_candidates (canonical_url, batch_id) VALUES (?, ?)`)
       .bind(canonicalUrl, batchId).run();
     if ((result.meta.changes ?? 0) === 1) accepted += 1;
@@ -1059,7 +1076,7 @@ async function handleDiscoveryUrlClaim(request: Request, env: Env): Promise<Resp
     WHERE attempts < ? AND ((status='queued' AND available_at<=CURRENT_TIMESTAMP)
       OR (status='leased' AND lease_until<CURRENT_TIMESTAMP))
     ORDER BY created_at, id LIMIT 1`).bind(MAX_DISCOVERY_ATTEMPTS).first<{ id: number; canonical_url: string }>();
-  if (!candidate) return json({ ok: true, candidate: null });
+  if (!candidate) return json({ ok: true, candidate: null, retry_after_seconds: await discoveryQueueRetryAfter(env, 'discovery_url_candidates') });
   const claimed = await env.DB.prepare(`UPDATE discovery_url_candidates SET status='leased', attempts=attempts+1,
       lease_until=datetime('now', '+6 hours'), updated_at=CURRENT_TIMESTAMP WHERE id=? AND
       ((status='queued' AND available_at<=CURRENT_TIMESTAMP) OR (status='leased' AND lease_until<CURRENT_TIMESTAMP))`)
@@ -1261,6 +1278,63 @@ async function handleIngest(request: Request, env: Env): Promise<Response> {
     try { await sendText(env, env.TELEGRAM_ADMIN_ID, `رسانه جدید در انتظار بررسی است؛ شناسه ${mediaId}: ${input.title.slice(0, 180)}\n/approve ${mediaId} یا /reject ${mediaId}`); } catch { /* persistent D1 state remains authoritative */ }
   }
   return json({ ok: true, media_id: mediaId, status: initialStatus }, 201);
+}
+
+async function handleThumbnailRepairList(request: Request, env: Env): Promise<Response> {
+  if (!processorAuthorized(request, env)) return json({ error: 'unauthorized' }, 401);
+  let input: { limit?: number };
+  try { input = await request.json() as typeof input; } catch { return json({ error: 'invalid_json' }, 400); }
+  const limit = Number.isSafeInteger(input.limit) ? Math.max(1, Math.min(input.limit!, 50)) : 20;
+  const rows = await env.DB.prepare(`SELECT DISTINCT m.id AS media_id, m.telegram_storage_chat_id,
+      m.telegram_storage_message_id, m.title, m.duration_seconds, m.thumbnail_url AS source_thumbnail_url
+    FROM media m JOIN publications p ON p.media_id=m.id
+    WHERE m.status='failed' AND p.status='failed'
+      AND p.error_text LIKE '%failed to get HTTP URL content%'
+      AND m.storage_transport='mtproto' AND m.telegram_storage_chat_id IS NOT NULL
+      AND m.telegram_storage_message_id IS NOT NULL
+    ORDER BY m.id LIMIT ?`).bind(limit).all<{
+      media_id: number; telegram_storage_chat_id: number; telegram_storage_message_id: number;
+      title: string; duration_seconds: number | null; source_thumbnail_url: string | null;
+    }>();
+  return json({ ok: true, items: rows.results ?? [] });
+}
+
+async function handleThumbnailRepairComplete(request: Request, env: Env): Promise<Response> {
+  if (!processorAuthorized(request, env)) return json({ error: 'unauthorized' }, 401);
+  let input: { media_id?: number; thumbnail_image_b64?: string };
+  try { input = await request.json() as typeof input; } catch { return json({ error: 'invalid_json' }, 400); }
+  const mediaId = input.media_id;
+  if (typeof mediaId !== 'number' || !Number.isSafeInteger(mediaId) || mediaId <= 0 || !input.thumbnail_image_b64) {
+    return json({ error: 'invalid_thumbnail_repair' }, 400);
+  }
+  const thumbnail = decodeJpegBase64(input.thumbnail_image_b64);
+  if (!thumbnail) return json({ error: 'invalid_thumbnail_image' }, 400);
+  const eligible = await env.DB.prepare(`SELECT m.id FROM media m JOIN publications p ON p.media_id=m.id
+    WHERE m.id=? AND m.status='failed' AND p.status='failed'
+      AND p.error_text LIKE '%failed to get HTTP URL content%'
+      AND m.storage_transport='mtproto' AND m.telegram_storage_chat_id IS NOT NULL
+      AND m.telegram_storage_message_id IS NOT NULL LIMIT 1`).bind(mediaId).first<{ id: number }>();
+  if (!eligible) return json({ error: 'media_not_eligible_for_thumbnail_repair' }, 409);
+
+  let thumbnailReference: string;
+  try { thumbnailReference = await cacheThumbnailImage(env, thumbnail); }
+  catch (error) {
+    console.error('thumbnail_repair_cache_failed', mediaId, error instanceof Error ? error.message.slice(0, 160) : 'unknown');
+    return json({ error: 'thumbnail_cache_failed' }, 502);
+  }
+  await env.DB.batch([
+    env.DB.prepare("UPDATE media SET thumbnail_url=?, status='ready', updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='failed'")
+      .bind(thumbnailReference, mediaId),
+    env.DB.prepare(`UPDATE publications SET status='pending', scheduled_at=NULL, error_text=NULL
+      WHERE media_id=? AND status='failed' AND error_text LIKE '%failed to get HTTP URL content%'`).bind(mediaId),
+    env.DB.prepare("INSERT OR IGNORE INTO jobs (kind, idempotency_key, media_id, status, payload_json) VALUES ('publish', ?, ?, 'queued', '{}')")
+      .bind(`publish:${mediaId}`, mediaId),
+    env.DB.prepare("UPDATE jobs SET status='queued', attempts=0, available_at=CURRENT_TIMESTAMP, lease_until=NULL, last_error=NULL, updated_at=CURRENT_TIMESTAMP WHERE kind='publish' AND media_id=?")
+      .bind(mediaId),
+  ]);
+  try { await env.DELIVERY_QUEUE.send({ type: 'publish', media_id: mediaId }); }
+  catch { console.error('thumbnail_repair_publish_enqueue_failed', mediaId); }
+  return json({ ok: true, media_id: mediaId, thumbnail_url: thumbnailReference, queued_for_publication: true });
 }
 
 async function publishMedia(env: Env, mediaId: number, forceImmediate = false): Promise<number | null> {
@@ -1699,6 +1773,8 @@ export default {
     if (request.method === 'POST' && url.pathname === '/internal/jobs/complete') return handleProcessorJob(request, env, 'complete');
     if (request.method === 'POST' && url.pathname === '/internal/jobs/fail') return handleProcessorJob(request, env, 'fail');
     if (request.method === 'POST' && url.pathname === '/internal/media/ingest') return handleIngest(request, env);
+    if (request.method === 'POST' && url.pathname === '/internal/media/thumbnail-repair/list') return handleThumbnailRepairList(request, env);
+    if (request.method === 'POST' && url.pathname === '/internal/media/thumbnail-repair/complete') return handleThumbnailRepairComplete(request, env);
     return json({ error: 'not_found' }, 404);
   },
   async queue(batch: QueueBatch<QueueMessage>, env: Env) { await handleQueue(batch, env); },

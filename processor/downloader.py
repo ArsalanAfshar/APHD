@@ -6,6 +6,9 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urljoin, urlparse
+
+import requests
 
 from processor.source.cookies import cookiefile_from_env
 from processor.source.pornhub import MediaMetadata
@@ -242,6 +245,73 @@ def create_midpoint_thumbnail(path: Path, output: Path, *, duration_seconds: int
             print(f"stage=thumbnail_frame bytes={size} at_seconds={seek_seconds:.1f}", flush=True)
             return output
     raise ValueError("Could not create a compact midpoint thumbnail under 512 KiB")
+
+
+def _trusted_thumbnail_url(raw: str) -> bool:
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and not parsed.username and not parsed.password and (
+        host == "pornhub.com" or host.endswith(".pornhub.com")
+        or host == "phncdn.com" or host.endswith(".phncdn.com")
+    )
+
+
+def create_source_thumbnail(raw_url: str, output: Path, *, max_download_bytes: int = 8 * MIB) -> Path:
+    """Fetch a trusted source thumbnail and normalize it to a compact JPEG for Telegram."""
+    if not _trusted_thumbnail_url(raw_url):
+        raise ValueError("Source thumbnail URL is not an allowed HTTPS Pornhub/CDN URL")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    source_path = output.with_name(f".{output.stem}.source-image")
+    current_url = raw_url
+    try:
+        for _ in range(4):
+            if not _trusted_thumbnail_url(current_url):
+                raise ValueError("Source thumbnail redirect left the trusted HTTPS host allowlist")
+            with requests.get(current_url, stream=True, timeout=(5, 20), allow_redirects=False) as response:
+                if 300 <= response.status_code < 400:
+                    location = response.headers.get("Location")
+                    if not location:
+                        raise ValueError("Source thumbnail redirect had no Location header")
+                    current_url = urljoin(current_url, location)
+                    continue
+                response.raise_for_status()
+                content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                if not content_type.startswith("image/"):
+                    raise ValueError(f"Source thumbnail was not an image ({content_type or 'unknown content type'})")
+                declared_size = response.headers.get("Content-Length")
+                if declared_size and int(declared_size) > max_download_bytes:
+                    raise ValueError("Source thumbnail exceeds the download size limit")
+                total = 0
+                with source_path.open("wb") as source:
+                    for chunk in response.iter_content(chunk_size=64 * 1024):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > max_download_bytes:
+                            raise ValueError("Source thumbnail exceeds the download size limit")
+                        source.write(chunk)
+                if total == 0:
+                    raise ValueError("Source thumbnail download was empty")
+                break
+        else:
+            raise ValueError("Source thumbnail redirected too many times")
+
+        for quality in (7, 11, 15):
+            subprocess.run([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source_path),
+                "-frames:v", "1", "-vf", "scale='min(960,iw)':-2", "-threads", "1",
+                "-q:v", str(quality), "-f", "image2", str(output),
+            ], check=True, capture_output=True, text=True, timeout=30)
+            size = output.stat().st_size if output.is_file() else 0
+            if 0 < size <= 512 * 1024:
+                print(f"stage=source_thumbnail_ready bytes={size}", flush=True)
+                return output
+        raise ValueError("Could not normalize the source thumbnail under 512 KiB")
+    finally:
+        source_path.unlink(missing_ok=True)
 
 
 def prepare_streamable_media(
