@@ -40,7 +40,7 @@ def test_default_discovery_spans_multiple_sorts_and_pages():
     assert {"mr", "mv", "tr", "cm", "ht", "lg"}.issubset({
         url.split("o=", 1)[1].split("&", 1)[0] for url in DEFAULT_DISCOVERY_URLS
     })
-    assert {"1", "2", "3"}.issubset({
+    assert {"1", "2", "3", "4", "5"}.issubset({
         url.split("page=", 1)[1] for url in DEFAULT_DISCOVERY_URLS
     })
 

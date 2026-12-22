@@ -47,16 +47,18 @@ class FakeLocator:
 
 
 class FakePage:
-    def __init__(self, hrefs=None, timeout=False):
+    def __init__(self, hrefs=None, timeout=False, hrefs_by_url=None):
         self.hrefs = hrefs if hrefs is not None else [
             "/view_video.php?viewkey=video1",
             "https://www.pornhub.com/view_video.php?viewkey=video1",
             "https://example.com/view_video.php?viewkey=bad",
         ]
+        self.hrefs_by_url = hrefs_by_url or {}
         self.timeout = timeout
         self.locator_calls = []
 
-    def goto(self, _url, **_kwargs):
+    def goto(self, url, **_kwargs):
+        self.hrefs = self.hrefs_by_url.get(url, self.hrefs)
         return FakeResponse()
 
     def wait_for_function(self, _script, **_kwargs):
@@ -139,6 +141,25 @@ def test_browser_discovery_is_visible_but_hides_visual_media(monkeypatch, tmp_pa
     assert context.init_scripts == [VISUAL_MEDIA_HIDE_SCRIPT]
     assert "img, video, audio, picture, canvas, svg" in VISUAL_MEDIA_HIDE_SCRIPT
     assert "background-image: none !important" in VISUAL_MEDIA_HIDE_SCRIPT
+
+
+def test_browser_discovery_fills_200_unique_urls_across_listing_pages(monkeypatch):
+    listings = tuple(f"https://www.pornhub.com/video?o=mr&page={page}" for page in range(1, 11))
+    links = {
+        listing: [f"/view_video.php?viewkey=list{index}_video{video}" for video in range(20)]
+        for index, listing in enumerate(listings)
+    }
+    page = FakePage(hrefs_by_url=links)
+    fake_playwright(monkeypatch, page)
+    config = DiscoveryConfig(max_results=200, max_scan=200, discovery_urls=listings)
+
+    result = discover_with_chromium(config)
+
+    assert len(result) == 200
+    assert len(set(result)) == 200
+    assert [result[index].split("viewkey=")[1] for index in range(10)] == [
+        f"list{listing}_video0" for listing in range(10)
+    ]
 
 
 def test_age_gate_is_left_for_user_to_confirm_in_visible_page(monkeypatch, capsys):

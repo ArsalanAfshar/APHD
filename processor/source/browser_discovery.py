@@ -62,7 +62,7 @@ def discover_with_chromium(
     except ImportError as error:
         raise RuntimeError("Playwright is missing; use scripts\\discover-submit.cmd to install it") from error
 
-    seen: set[str] = set()
+    listing_candidates: list[list[str]] = []
     urls: list[str] = []
     with sync_playwright() as playwright:
         try:
@@ -78,19 +78,16 @@ def discover_with_chromium(
                 "Chrome is visible. Images, thumbnails, and video are blocked/hidden. "
                 "If an age-confirmation page appears, confirm it manually in Chrome."
             )
-            per_listing_limit = max(1, (config.max_scan + len(config.discovery_urls) - 1) // len(config.discovery_urls))
             listing_errors = 0
             for listing_index, listing_url in enumerate(config.discovery_urls):
-                if len(urls) >= config.max_scan:
-                    break
                 try:
                     response = page.goto(listing_url, wait_until="domcontentloaded", timeout=60_000)
                     status = response.status if response else None
                     if status is not None and status >= 400:
                         raise SourceRejected(f"HTTP {status}")
-                    # Allow a full manual age-gate wait on the first page; later catalog pages
-                    # should fail fast so one stale listing cannot hold up a wide scan.
-                    wait_ms = age_wait_seconds * 1000 if listing_index == 0 else min(age_wait_seconds * 1000, 20_000)
+                    # The first visible page gets the full manual age-gate wait. Other
+                    # listings fail fast, so one stale page cannot block the entire scan.
+                    wait_ms = age_wait_seconds * 1000 if listing_index == 0 else min(age_wait_seconds * 1000, 10_000)
                     page.wait_for_function(
                         "document.querySelectorAll(\"a[href*='viewkey=']\").length > 0",
                         timeout=wait_ms,
@@ -108,23 +105,47 @@ def discover_with_chromium(
                 raw_hrefs = page.locator('a[href*="viewkey="]').evaluate_all(
                     "elements => elements.map(element => element.getAttribute('href'))"
                 )
-                accepted = 0
+                page_urls: list[str] = []
+                page_seen: set[str] = set()
                 for href in raw_hrefs:
                     if not isinstance(href, str):
                         continue
                     candidate = _video_url({"webpage_url": urljoin(listing_url, href)})
-                    if candidate and candidate not in seen:
+                    if candidate and candidate not in page_seen:
+                        page_seen.add(candidate)
+                        page_urls.append(candidate)
+                        if len(page_urls) >= config.max_scan:
+                            break
+                if page_urls:
+                    listing_candidates.append(page_urls)
+
+            # Interleave listings instead of exhausting one list first. This preserves
+            # sort/page diversity while allowing duplicates to be skipped and the batch
+            # to fill up to its 200-URL cap.
+            seen: set[str] = set()
+            for offset in range(max((len(items) for items in listing_candidates), default=0)):
+                for items in listing_candidates:
+                    if offset >= len(items):
+                        continue
+                    candidate = items[offset]
+                    if candidate not in seen:
                         seen.add(candidate)
                         urls.append(candidate)
-                        accepted += 1
-                        if accepted >= per_listing_limit or len(urls) >= config.max_scan:
+                        if len(urls) >= config.max_scan:
                             break
+                if len(urls) >= config.max_scan:
+                    break
 
             if not urls:
                 raise SourceRejected(
                     f"No Pornhub video URLs found across {len(config.discovery_urls)} listing pages "
                     f"({listing_errors} pages failed or timed out)"
                 )
+            print(
+                f"Chrome collected {len(urls)} clean unique video URLs "
+                f"(limit {config.max_scan}; successful listings {len(listing_candidates)}/{len(config.discovery_urls)}).",
+                flush=True,
+            )
         finally:
             context.close()
             browser.close()

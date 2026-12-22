@@ -38,7 +38,7 @@ if not exist ".env" (
   exit /b 2
 )
 
-echo Starting private URL collection. The website runs hidden; only an age-confirmation dialog may appear.
+echo Opening visible Chrome on this PC for manual age confirmation. Images, thumbnails, and video remain hidden.
 ".venv\Scripts\python.exe" -m processor.browser_cli submit-browser-discovery
 set "result=%errorlevel%"
 if not "%result%"=="0" echo URL collection did not complete. See the message above.
