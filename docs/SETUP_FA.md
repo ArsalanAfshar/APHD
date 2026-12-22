@@ -112,9 +112,9 @@ Secret webhook header توسط Worker بررسی می‌شود. توکن را د
 
 ## ۵) GitHub Actions و Secrets
 
-در GitHub، یک Environment به نام `telegram-processing` بسازید. دسترسی به آن را به افراد قابل اعتماد محدود کنید و Secretها را در سطح همین Environment ثبت کنید. مخزن خصوصی توصیه می‌شود؛ فقط یک workflow دستی برای پردازش صف وجود دارد و هیچ workflow زمان‌بندی‌شده یا diagnostic جداگانه‌ای اجرا نمی‌شود. زمان job روی ۳۵۰ دقیقه تنظیم شده است.
+در GitHub، یک Environment به نام `telegram-processing` بسازید. دسترسی به آن را به افراد قابل اعتماد محدود کنید و Secretها را در سطح همین Environment ثبت کنید. مخزن خصوصی توصیه می‌شود؛ دو workflow دستی وجود دارد: یکی برای پردازش صف URLها و دیگری برای تعمیر thumbnailهای انتشار ناموفق. هیچ workflow زمان‌بندی‌شده‌ای اجرا نمی‌شود. زمان هر job روی ۳۵۰ دقیقه تنظیم شده است.
 
-**بازیابی پس از توقف Actions:** URLها و وضعیت کارها در D1 می‌مانند، نه روی runner. اگر runner وسط دانلود متوقف شود، فایل موقت از بین می‌رود و مورد در اجرای دستی بعدی دوباره claim می‌شود؛ اما لازم نیست Secrets یا تنظیمات را دوباره وارد کنید. lease کار پس از ۶ ساعت منقضی می‌شود. برای ادامه، همان workflow دستی را دوباره اجرا کنید.
+**بازیابی پس از توقف Actions:** URLها و وضعیت کارها در D1 می‌مانند، نه روی runner. اگر runner وسط دانلود متوقف شود، فایل موقت از بین می‌رود و مورد در اجرای دستی بعدی دوباره claim می‌شود؛ اما لازم نیست Secrets یا تنظیمات را دوباره وارد کنید. lease کار پس از ۶ ساعت منقضی می‌شود. صف URL را با workflow پردازش و خطاهای thumbnail را با workflow تعمیر دوباره اجرا کنید.
 
 **Environment secrets:**
 
@@ -145,7 +145,7 @@ Secret webhook header توسط Worker بررسی می‌شود. توکن را د
 /authorize CREATOR_ID شرح_مدرک_مجوز_بازنشر
 ```
 
-`PH_AUTHORIZED_CREATOR_IDS` و رکورد `/authorize` هر دو باید منطبق باشند؛ هیچ‌کدام جای بررسی واقعی حقوق را نمی‌گیرد. برای اجرای دستی: Actions → Authorized Pornhub media processing → Run workflow.
+`PH_AUTHORIZED_CREATOR_IDS` و رکورد `/authorize` هر دو باید منطبق باشند؛ هیچ‌کدام جای بررسی واقعی حقوق را نمی‌گیرد. برای پردازش صف: Actions → Process queued Pornhub URLs → Run workflow. برای بازسازی thumbnail و صف‌بندی مجدد انتشارهای شکست‌خورده: Actions → Repair failed thumbnail publications → Run workflow.
 
 ## ۶) اجرای POC بزرگ‌فایل
 
